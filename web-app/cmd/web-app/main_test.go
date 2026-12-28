@@ -101,13 +101,19 @@ func TestHSTSDoesNotCoverSubdomains(t *testing.T) {
 	}
 }
 
+// stalledMailer delivers one mail after firstSend, then stops responding.
 type stalledMailer struct {
 	email.Mailer
-	sends int
+	firstSend time.Duration
+	sends     int
 }
 
 func (m *stalledMailer) SendExpiryNotice(ctx context.Context, _, _ string) error {
 	m.sends++
+	if m.sends == 1 {
+		time.Sleep(m.firstSend)
+		return nil
+	}
 	<-ctx.Done()
 	return ctx.Err()
 }
@@ -138,22 +144,25 @@ func TestStalledMailServerDoesNotBlockMaintenance(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		mailer := &stalledMailer{}
+		// Not a multiple of the send timeout, so the run's limit expires in the
+		// middle of a send and never at the same instant as the send's own limit.
+		mailer := &stalledMailer{firstSend: 10 * time.Second}
 		start := time.Now()
 		runMaintenanceOnce(t.Context(), database, mailer, internalgrpc.NewServer(database, "salt"), &config.Config{})
 
 		if got := time.Since(start); got != expiryNoticesTimeout {
 			t.Errorf("run took %s, want %s", got, expiryNoticesTimeout)
 		}
-		if want := int(expiryNoticesTimeout / expiryNoticeTimeout); mailer.sends != want {
-			t.Errorf("tried %d recipients, want %d", mailer.sends, want)
+		// 10s for the first, nine full 30s timeouts, and one cut off after 20s.
+		if mailer.sends != 11 {
+			t.Errorf("tried %d recipients, want 11", mailer.sends)
 		}
 		unnotified, err := database.ListExpiredUnnotifiedEmails(t.Context())
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(unnotified) != 20 {
-			t.Errorf("%d users left to notify, want all 20", len(unnotified))
+		if len(unnotified) != 19 {
+			t.Errorf("%d users left to notify, want all but the first", len(unnotified))
 		}
 	})
 }
