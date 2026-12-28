@@ -127,3 +127,42 @@ func TestRunExpiryRemovesExpiredIPsEveryHour(t *testing.T) {
 		<-stopped
 	})
 }
+
+// shutdownMailer has the app shut down in the middle of its first send.
+type shutdownMailer struct {
+	shutdown context.CancelFunc
+	sends    int
+}
+
+func (m *shutdownMailer) SendExpiryNotice(ctx context.Context, _, _ string) error {
+	m.sends++
+	m.shutdown()
+	return ctx.Err()
+}
+
+func TestShutdownFinishesAndRecordsTheCurrentNotice(t *testing.T) {
+	s := newService(t, 0) // every IP is expired at once
+	for _, addr := range []string{"a@example.com", "b@example.com", "c@example.com"} {
+		if err := s.AddEmail(t.Context(), addr); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.AuthorizeIP(t.Context(), addr, ip); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	mailer := &shutdownMailer{shutdown: cancel}
+	s.expireIPs(ctx, mailer, "https://x")
+
+	if mailer.sends != 1 {
+		t.Errorf("started %d sends, want none after shutdown began", mailer.sends)
+	}
+	unnotified, err := s.db.ListExpiredUnnotifiedEmails(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(unnotified) != 2 {
+		t.Errorf("%d users left to notify, want 2: the sent notice was not recorded", len(unnotified))
+	}
+}

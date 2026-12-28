@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -155,8 +156,9 @@ func main() {
 		}
 	}()
 
-	go accessSvc.RunExpiry(ctx, mailer, cfg.BaseURL)
-	go h.RunTokenCleanup(ctx)
+	var jobs sync.WaitGroup
+	jobs.Go(func() { accessSvc.RunExpiry(ctx, mailer, cfg.BaseURL) })
+	jobs.Go(func() { h.RunTokenCleanup(ctx) })
 
 	<-ctx.Done()
 	log.Println("shutting down...")
@@ -180,6 +182,18 @@ func main() {
 	case <-time.After(10 * time.Second):
 		log.Printf("grpc graceful shutdown timed out; forcing stop")
 		grpcServer.Stop()
+	}
+
+	jobsDone := make(chan struct{})
+	go func() {
+		jobs.Wait()
+		close(jobsDone)
+	}()
+
+	select {
+	case <-jobsDone:
+	case <-time.After(10 * time.Second):
+		log.Printf("background jobs did not stop in time; exiting anyway")
 	}
 
 	log.Println("stopped")
