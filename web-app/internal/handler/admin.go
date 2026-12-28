@@ -12,7 +12,6 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
-	"time"
 
 	"golang.org/x/crypto/bcrypt"
 )
@@ -313,14 +312,7 @@ func (h *Handler) adminKeys(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		go func() {
-			// The client keeps its last rules once disconnected, so it must first
-			// receive a snapshot without this key's CIDRs.
-			h.grpcSrv.NotifyKeyHash(hash)
-			disconnectCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			h.grpcSrv.DisconnectRevokedSubscribers(disconnectCtx)
-		}()
+		h.grpcSrv.NotifyKeyHash(hash)
 
 		h.renderKeysPartialOrRedirect(w, r, ctx)
 
