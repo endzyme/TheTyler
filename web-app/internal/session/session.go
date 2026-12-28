@@ -13,7 +13,6 @@ import (
 
 const CookieName = "tyler_session"
 
-// sessionMaxAge is the server-side TTL for sessions. Must match the cookie MaxAge.
 const sessionMaxAge = 30 * 24 * time.Hour
 
 var ErrInvalid = errors.New("invalid session")
@@ -69,7 +68,6 @@ func Get(r *http.Request, secret []byte) (email string, isAdmin bool, err error)
 		return "", false, ErrInvalid
 	}
 
-	// Payload format: email|adminFlag|expiresAtUnix
 	fields := strings.SplitN(payload, "|", 3)
 	if len(fields) != 3 {
 		return "", false, ErrInvalid

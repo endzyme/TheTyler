@@ -30,7 +30,6 @@ GITHUB_TOKEN="${GITHUB_TOKEN:-}"
 log() { printf '[the-tyler-update] %s\n' "$*"; }
 die() { printf '[the-tyler-update] ERROR: %s\n' "$*" >&2; exit 1; }
 
-# Serialize runs so an overlapping timer firing can't race a swap in progress.
 LOCK_FILE="/run/the-tyler-update.lock"
 exec 9>"$LOCK_FILE" || die "cannot open lock file $LOCK_FILE"
 if ! flock -n 9; then
@@ -42,14 +41,12 @@ command -v curl >/dev/null 2>&1 || die "curl is required"
 command -v tar >/dev/null 2>&1 || die "tar is required"
 command -v sha256sum >/dev/null 2>&1 || die "sha256sum is required"
 
-# --- Architecture -----------------------------------------------------------
 case "$(uname -m)" in
 	x86_64 | amd64) ARCH="amd64" ;;
 	aarch64 | arm64) ARCH="arm64" ;;
 	*) die "unsupported architecture: $(uname -m)" ;;
 esac
 
-# --- curl helper (adds auth header only when a token is set) ----------------
 gh_curl() {
 	if [ -n "$GITHUB_TOKEN" ]; then
 		curl -fsSL -H "Authorization: Bearer ${GITHUB_TOKEN}" "$@"
@@ -58,7 +55,6 @@ gh_curl() {
 	fi
 }
 
-# --- Latest released tag ----------------------------------------------------
 API_URL="https://api.github.com/repos/${GITHUB_REPO}/releases/latest"
 RELEASE_JSON="$(gh_curl "$API_URL")" || die "failed to query $API_URL"
 # Extract "tag_name": "vX.Y.Z" without depending on jq.
@@ -68,7 +64,6 @@ LATEST_TAG="$(printf '%s' "$RELEASE_JSON" \
 [ -n "$LATEST_TAG" ] || die "could not parse tag_name from GitHub API response"
 LATEST_VER="${LATEST_TAG#v}"
 
-# --- Installed version (first managed binary is the reference) --------------
 FIRST_BIN="${COMPONENTS%%:*}"
 REF_BIN="${INSTALL_DIR}/${FIRST_BIN}"
 if [ -x "$REF_BIN" ]; then
@@ -94,7 +89,6 @@ if [ -n "$INSTALLED_VER" ]; then
 	fi
 fi
 
-# --- Download + verify ------------------------------------------------------
 TMP_DIR="$(mktemp -d)"
 cleanup() { rm -rf "$TMP_DIR"; }
 trap cleanup EXIT
@@ -118,7 +112,6 @@ log "verifying checksum"
 log "extracting"
 tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "$TMP_DIR"
 
-# --- Swap changed binaries --------------------------------------------------
 RESTART_UNITS=""
 for pair in $COMPONENTS; do
 	bin="${pair%%:*}"
@@ -131,7 +124,6 @@ for pair in $COMPONENTS; do
 		continue
 	fi
 
-	# Skip if byte-identical to what's already installed.
 	if [ -f "$cur" ] && cmp -s "$new" "$cur"; then
 		log "${bin} unchanged"
 		continue
@@ -144,7 +136,6 @@ for pair in $COMPONENTS; do
 	RESTART_UNITS="${RESTART_UNITS} ${unit}"
 done
 
-# --- Self-update the script (last, right before restarts) -------------------
 if [ -f "${TMP_DIR}/the-tyler-update.sh" ] && [ -n "$SCRIPT_PATH" ]; then
 	if ! cmp -s "${TMP_DIR}/the-tyler-update.sh" "$SCRIPT_PATH"; then
 		install -m 0755 "${TMP_DIR}/the-tyler-update.sh" "${SCRIPT_PATH}.new"
@@ -158,7 +149,6 @@ if [ -z "$RESTART_UNITS" ]; then
 	exit 0
 fi
 
-# --- Restart affected units -------------------------------------------------
 for unit in $RESTART_UNITS; do
 	log "restarting ${unit}"
 	systemctl restart "$unit" || log "warning: failed to restart ${unit}"

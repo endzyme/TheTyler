@@ -22,7 +22,7 @@ type Config struct {
 	ResendAPIKey       string
 	ResendFrom         string
 	BaseURL            string
-	SecureCookie       bool // true when BASE_URL uses https
+	SecureCookie       bool
 	TokenExpiryMinutes int
 	TokenExpiry        time.Duration
 	IPTTLDays          int
@@ -59,7 +59,6 @@ func Load() (*Config, error) {
 	}
 	decoded, err := base64.StdEncoding.DecodeString(secretRaw)
 	if err != nil {
-		// try raw URL encoding
 		decoded, err = base64.RawURLEncoding.DecodeString(secretRaw)
 		if err != nil {
 			return nil, fmt.Errorf("MAGIC_LINK_SECRET: base64 decode failed: %w", err)

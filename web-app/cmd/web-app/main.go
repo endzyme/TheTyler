@@ -46,30 +46,26 @@ func securityHeaders(cfg *config.Config, next http.Handler) http.Handler {
 		h := w.Header()
 		// Prevent magic-link tokens in the URL from leaking via Referer.
 		h.Set("Referrer-Policy", "no-referrer")
-		// Prevent MIME-type sniffing.
 		h.Set("X-Content-Type-Options", "nosniff")
-		// Deny embedding in iframes (clickjacking protection).
 		h.Set("X-Frame-Options", "DENY")
-		// Restrict resource loading; allow htmx from unpkg (trusted CDN).
 		h.Set("Content-Security-Policy",
 			"default-src 'self'; script-src 'self' https://unpkg.com 'unsafe-inline'; style-src 'self' 'unsafe-inline'")
-		// Only send HSTS when the server is reached over TLS.
 		if cfg.SecureCookie {
-			h.Set("Strict-Transport-Security", "max-age=63072000; includeSubDomains")
+			h.Set("Strict-Transport-Security", "max-age=63072000")
 		}
 		next.ServeHTTP(w, r)
 	})
 }
 
-// maintenanceInterval is how often the web app scans for expired IP records to
-// notify on and prunes stale single-use token records.
-const maintenanceInterval = time.Hour
+const (
+	maintenanceInterval = time.Hour
+	expiryNoticeTimeout = 30 * time.Second
+	// Caps all notices in one run, so that a stalled mail server cannot hold up
+	// the next run and the revocations it pushes.
+	expiryNoticesTimeout = 5 * time.Minute
+)
 
-// runMaintenance runs periodic housekeeping until ctx is cancelled: it emails
-// users whose authorized IPs have expired (once per lapse) and deletes
-// single-use token records that are well past their usefulness.
-func runMaintenance(ctx context.Context, database *db.DB, mailer email.Mailer, cfg *config.Config) {
-	// Run once shortly after startup, then on a fixed interval.
+func runMaintenance(ctx context.Context, database *db.DB, mailer email.Mailer, grpcSrv *internalgrpc.Server, cfg *config.Config) {
 	timer := time.NewTimer(time.Minute)
 	defer timer.Stop()
 
@@ -78,41 +74,58 @@ func runMaintenance(ctx context.Context, database *db.DB, mailer email.Mailer, c
 		case <-ctx.Done():
 			return
 		case <-timer.C:
-			runMaintenanceOnce(ctx, database, mailer, cfg)
+			runMaintenanceOnce(ctx, database, mailer, grpcSrv, cfg)
 			timer.Reset(maintenanceInterval)
 		}
 	}
 }
 
-func runMaintenanceOnce(ctx context.Context, database *db.DB, mailer email.Mailer, cfg *config.Config) {
-	// Notify users whose IPs have expired since the last run.
+func runMaintenanceOnce(ctx context.Context, database *db.DB, mailer email.Mailer, grpcSrv *internalgrpc.Server, cfg *config.Config) {
+	// Must precede the emails: they say the IP has been removed, and a stalled
+	// mail server must not delay revocation.
+	grpcSrv.NotifyAll()
+
 	emails, err := database.ListExpiredUnnotifiedEmails(ctx)
 	if err != nil {
 		log.Printf("maintenance: list expired: %v", err)
 	} else {
-		for _, addr := range emails {
-			if err := mailer.SendExpiryNotice(ctx, addr, cfg.BaseURL); err != nil {
+		batchCtx, cancel := context.WithTimeout(ctx, expiryNoticesTimeout)
+		defer cancel()
+		sent := 0
+		for i, addr := range emails {
+			if batchCtx.Err() != nil {
+				log.Printf("maintenance: out of time; leaving %d expiry notice(s) for the next run", len(emails)-i)
+				break
+			}
+			if err := sendExpiryNotice(batchCtx, mailer, addr, cfg.BaseURL); err != nil {
 				log.Printf("maintenance: send expiry notice to %q: %v", addr, err)
 				continue // leave unnotified so it retries on the next run
 			}
+			sent++
 			if err := database.MarkExpiredNotifiedForEmail(ctx, addr); err != nil {
 				log.Printf("maintenance: mark notified %q: %v", addr, err)
 			}
 		}
-		if len(emails) > 0 {
-			log.Printf("maintenance: sent expiry notices to %d recipient(s)", len(emails))
+		if sent > 0 {
+			log.Printf("maintenance: sent expiry notices to %d recipient(s)", sent)
 		}
 	}
 
-	// Prune single-use token records. A token is rejected on expiry before the
-	// used-token check ever runs, so records older than a day are dead weight.
-	if err := database.DeleteExpiredTokens(ctx, 24*time.Hour); err != nil {
+	// A record must outlive its token, or the link could be used again. The 24h
+	// minimum covers links sent before an operator shortened TokenExpiry.
+	if err := database.DeleteExpiredTokens(ctx, max(24*time.Hour, cfg.TokenExpiry)); err != nil {
 		log.Printf("maintenance: delete expired tokens: %v", err)
 	}
 }
 
+func sendExpiryNotice(ctx context.Context, mailer email.Mailer, addr, baseURL string) error {
+	ctx, cancel := context.WithTimeout(ctx, expiryNoticeTimeout)
+	defer cancel()
+	return mailer.SendExpiryNotice(ctx, addr, baseURL)
+}
+
 // version is the release version, injected at build time via -ldflags
-// "-X main.version=...". Defaults to "dev" for local builds.
+// "-X main.version=...".
 var version = "dev"
 
 func main() {
@@ -126,7 +139,6 @@ func main() {
 		log.Fatalf("config: %v", err)
 	}
 
-	// Open database
 	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)", cfg.DatabaseURL)
 	database, err := db.Open(dsn, cfg.IPTTLDays)
 	if err != nil {
@@ -134,7 +146,6 @@ func main() {
 	}
 	defer database.Close()
 
-	// Ensure admin emails are always authorized
 	for _, adminEmail := range cfg.AdminEmails {
 		if err := database.AddAuthorizedEmail(context.Background(), adminEmail); err != nil {
 			log.Fatalf("seeding admin email %s: %v", adminEmail, err)
@@ -142,7 +153,6 @@ func main() {
 		log.Printf("admin email authorized: %s", adminEmail)
 	}
 
-	// Email mailer
 	mailer, err := email.New(cfg.EmailDriver, email.MailerConfig{
 		SMTPHost:     cfg.SMTPHost,
 		SMTPPort:     cfg.SMTPPort,
@@ -156,11 +166,9 @@ func main() {
 		log.Fatalf("email: %v", err)
 	}
 
-	// gRPC server
 	grpcSrv := internalgrpc.NewServer(database, cfg.APIKeySalt)
 	grpcServer := grpc.NewServer(
 		grpc.ChainStreamInterceptor(grpcSrv.APIKeyInterceptor()),
-		grpc.ChainUnaryInterceptor(grpcSrv.APIKeyUnaryInterceptor()),
 		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
 			MinTime:             20 * time.Second,
 			PermitWithoutStream: true,
@@ -172,7 +180,6 @@ func main() {
 	)
 	tylerv1.RegisterAllowlistServiceServer(grpcServer, grpcSrv)
 
-	// HTTP handlers
 	h, err := handler.New(cfg, database, mailer, grpcSrv, version)
 	if err != nil {
 		log.Fatalf("handler: %v", err)
@@ -189,17 +196,14 @@ func main() {
 		IdleTimeout:  60 * time.Second,
 	}
 
-	// Signal handling
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	// Start gRPC listener
 	grpcLn, err := net.Listen("tcp", fmt.Sprintf(":%d", cfg.GRPCPort))
 	if err != nil {
 		log.Fatalf("grpc listen: %v", err)
 	}
 
-	// Start HTTP server
 	go func() {
 		log.Printf("HTTP listening on :%d", cfg.HTTPPort)
 		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
@@ -208,7 +212,6 @@ func main() {
 		}
 	}()
 
-	// Start gRPC server
 	go func() {
 		log.Printf("gRPC listening on :%d", cfg.GRPCPort)
 		if err := grpcServer.Serve(grpcLn); err != nil {
@@ -216,10 +219,8 @@ func main() {
 		}
 	}()
 
-	// Start background maintenance: expiry notifications and token cleanup.
-	go runMaintenance(ctx, database, mailer, cfg)
+	go runMaintenance(ctx, database, mailer, grpcSrv, cfg)
 
-	// Wait for shutdown signal
 	<-ctx.Done()
 	log.Println("shutting down...")
 

@@ -3,7 +3,6 @@ package handler
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/base64"
 	"log"
 	"net"
@@ -12,14 +11,10 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
-	"time"
 
-	"golang.org/x/crypto/bcrypt"
+	"github.com/endzyme/the-tyler/web-app/internal/apikey"
 )
 
-// isIPOrCIDR reports whether s is a valid bare IP address or CIDR prefix.
-// IPv6 allowlist records are stored as /64 prefixes, so the admin remove form
-// submits CIDR strings as well as bare IPv4 addresses.
 func isIPOrCIDR(s string) bool {
 	if net.ParseIP(s) != nil {
 		return true
@@ -28,11 +23,8 @@ func isIPOrCIDR(s string) bool {
 	return err == nil
 }
 
-// canonicalizeCIDR validates an operator-assigned network and returns it in
-// canonical, host-bits-masked form. A bare address is promoted to a single-host
-// prefix (/32 for IPv4, /128 for IPv6). It returns ok=false for anything that is
-// neither a valid IP nor a valid CIDR. Storing the canonical form keeps the
-// UNIQUE(api_key_id, cidr) constraint meaningful and lets remove match add.
+// Storing the canonical form keeps the UNIQUE(api_key_id, cidr) constraint
+// meaningful and lets remove match add.
 //
 // net/netip is used rather than net.ParseIP/ParseCIDR because the latter pair
 // mis-handles IPv4-mapped IPv6 input: net.ParseIP("::ffff:8.8.8.8").To4() is
@@ -47,7 +39,6 @@ func canonicalizeCIDR(s string) (string, bool) {
 		return "", false
 	}
 
-	// Bare address → single-host prefix.
 	if addr, err := netip.ParseAddr(s); err == nil {
 		addr = addr.Unmap()
 		if addr.Zone() != "" {
@@ -65,7 +56,7 @@ func canonicalizeCIDR(s string) (string, bool) {
 	}
 	// Reject the default route (0.0.0.0/0 or ::/0): assigning it would turn a
 	// key's client into allow-all and silently defeat the allowlist for that
-	// host. An admin typo should not be able to do that.
+	// host.
 	if p.Bits() == 0 {
 		return "", false
 	}
@@ -109,8 +100,6 @@ func (h *Handler) admin(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// keysPartialData assembles the data the "keys-partial" template needs: the key
-// list, live connection counts, per-key assigned CIDRs, and a CSRF token.
 func (h *Handler) keysPartialData(ctx context.Context, r *http.Request) (map[string]any, error) {
 	keys, err := h.db.ListAPIKeys(ctx)
 	if err != nil {
@@ -151,11 +140,12 @@ func (h *Handler) adminEmails(w http.ResponseWriter, r *http.Request) {
 			h.renderError(w, r, "Email address too long.", http.StatusBadRequest)
 			return
 		}
-		if _, err := mail.ParseAddress(emailAddr); err != nil {
+		parsed, err := mail.ParseAddress(emailAddr)
+		if err != nil {
 			h.renderError(w, r, "Invalid email address.", http.StatusBadRequest)
 			return
 		}
-		if err := h.db.AddAuthorizedEmail(ctx, emailAddr); err != nil {
+		if err := h.db.AddAuthorizedEmail(ctx, parsed.Address); err != nil {
 			log.Printf("admin: add email: %v", err)
 			h.renderError(w, r, "Internal error.", http.StatusInternalServerError)
 			return
@@ -267,15 +257,14 @@ func (h *Handler) adminKeys(w http.ResponseWriter, r *http.Request) {
 		}
 		key := base64.URLEncoding.EncodeToString(rawKey)
 
-		digest := sha256.Sum256([]byte(h.cfg.APIKeySalt + key))
-		hash, err := bcrypt.GenerateFromPassword(digest[:], bcrypt.DefaultCost)
+		hash, err := apikey.Hash(h.cfg.APIKeySalt, key)
 		if err != nil {
-			log.Printf("admin: bcrypt key: %v", err)
+			log.Printf("admin: hash key: %v", err)
 			h.renderError(w, r, "Internal error.", http.StatusInternalServerError)
 			return
 		}
 
-		id, err := h.db.CreateAPIKey(ctx, name, string(hash))
+		id, err := h.db.CreateAPIKey(ctx, name, hash)
 		if err != nil {
 			log.Printf("admin: create key: %v", err)
 			h.renderError(w, r, "Internal error.", http.StatusInternalServerError)
@@ -310,17 +299,19 @@ func (h *Handler) adminKeys(w http.ResponseWriter, r *http.Request) {
 			h.renderError(w, r, "Invalid key ID.", http.StatusBadRequest)
 			return
 		}
+		hash, err := h.db.GetAPIKeyHash(ctx, id)
+		if err != nil {
+			log.Printf("admin: lookup key hash %d: %v", id, err)
+			h.renderError(w, r, "Internal error.", http.StatusInternalServerError)
+			return
+		}
 		if err := h.db.DisableAPIKey(ctx, id); err != nil {
 			log.Printf("admin: disable key %d: %v", id, err)
 			h.renderError(w, r, "Internal error.", http.StatusInternalServerError)
 			return
 		}
 
-		go func() {
-			disconnectCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			h.grpcSrv.DisconnectRevokedSubscribers(disconnectCtx)
-		}()
+		h.grpcSrv.NotifyKeyHash(hash)
 
 		h.renderKeysPartialOrRedirect(w, r, ctx)
 
@@ -359,9 +350,6 @@ func (h *Handler) adminKeys(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// renderKeysPartialOrRedirect re-renders the keys-partial fragment for HTMX
-// requests, or redirects to /admin for a full page load. Shared by every
-// mutating key/CIDR action.
 func (h *Handler) renderKeysPartialOrRedirect(w http.ResponseWriter, r *http.Request, ctx context.Context) {
 	if r.Header.Get("HX-Request") == "true" {
 		data, err := h.keysPartialData(ctx, r)
@@ -375,9 +363,6 @@ func (h *Handler) renderKeysPartialOrRedirect(w http.ResponseWriter, r *http.Req
 	http.Redirect(w, r, "/admin", http.StatusSeeOther)
 }
 
-// adminKeyCIDRs handles assigning and removing operator networks for a single
-// API key. On success it pushes a fresh snapshot to that key's connected sync
-// clients so the change lands in nftables within seconds.
 func (h *Handler) adminKeyCIDRs(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
 		h.renderError(w, r, "Bad request.", http.StatusBadRequest)
@@ -399,9 +384,6 @@ func (h *Handler) adminKeyCIDRs(w http.ResponseWriter, r *http.Request) {
 
 	ctx := r.Context()
 
-	// Resolve the key up front. This both rejects requests for a nonexistent key
-	// (avoiding orphaned api_key_cidrs rows) and gives us the hash to target the
-	// push at just this key's connected clients.
 	hash, err := h.db.GetAPIKeyHash(ctx, id)
 	if err != nil {
 		log.Printf("admin: lookup key hash %d: %v", id, err)
@@ -431,7 +413,6 @@ func (h *Handler) adminKeyCIDRs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Push the change to just this key's connected clients.
 	go h.grpcSrv.NotifyKeyHash(hash)
 
 	h.renderKeysPartialOrRedirect(w, r, ctx)

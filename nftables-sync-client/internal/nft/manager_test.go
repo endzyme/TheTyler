@@ -39,7 +39,6 @@ func TestParseIPElementsIPv6Prefix(t *testing.T) {
 	if !bytes.Equal(v6[0].Key, wantStart) {
 		t.Fatalf("interval start = %v, want %v", v6[0].Key, []byte(wantStart))
 	}
-	// Exclusive upper bound is the next /64: 2001:db8:abcd:1235::.
 	wantEnd := net.ParseIP("2001:db8:abcd:1235::").To16()
 	if !v6[1].IntervalEnd {
 		t.Fatalf("second element is not marked IntervalEnd")
@@ -51,12 +50,12 @@ func TestParseIPElementsIPv6Prefix(t *testing.T) {
 
 func TestParseIPElementsMixedAndInvalid(t *testing.T) {
 	v4, v6, skipped := parseIPElements([]string{
-		"203.0.113.7",        // v4 host
-		"2001:db8::/64",      // v6 prefix
-		"not-an-ip",          // invalid
-		"10.0.0.0/8",         // v4 CIDR — not allowed in the non-interval v4 set
-		"",                   // empty
-		"::ffff:203.0.113.9", // v4-mapped v6 → treated as v4 host
+		"203.0.113.7",
+		"2001:db8::/64",
+		"not-an-ip",
+		"10.0.0.0/8", // v4 CIDR — not allowed in the non-interval v4 set
+		"",
+		"::ffff:203.0.113.9",
 	})
 	if len(v4) != 2 {
 		t.Fatalf("v4 elements = %d, want 2", len(v4))
@@ -67,7 +66,6 @@ func TestParseIPElementsMixedAndInvalid(t *testing.T) {
 	if skipped != 3 { // invalid, v4 CIDR, empty
 		t.Fatalf("skipped = %d, want 3", skipped)
 	}
-	// The v4-mapped address must be stored as a plain 4-byte IPv4 key.
 	if want := []byte{203, 0, 113, 9}; !bytes.Equal(v4[1].Key, want) {
 		t.Fatalf("v4-mapped key = %v, want %v", v4[1].Key, want)
 	}
@@ -96,7 +94,6 @@ func TestNetsToElementsMixedFamilies(t *testing.T) {
 	if len(elems) != 4 {
 		t.Fatalf("elements = %d, want 4", len(elems))
 	}
-	// v4 start is a 4-byte key; v6 start is a 16-byte key.
 	if len(elems[0].Key) != 4 {
 		t.Fatalf("v4 start key len = %d, want 4", len(elems[0].Key))
 	}
@@ -176,11 +173,11 @@ func TestConsolidateNetsMergesOverlapsAndDupes(t *testing.T) {
 func TestParseServerCIDRs(t *testing.T) {
 	v4, v6 := parseServerCIDRs([]string{
 		"203.0.113.0/24",
-		"10.0.0.5",             // bare IPv4 -> /32
-		"2001:db8::/48",        // v6 CIDR
-		"2001:db8:abcd:1234::", // bare IPv6 -> /128
-		"garbage",              // skipped
-		"",                     // skipped
+		"10.0.0.5",
+		"2001:db8::/48",
+		"2001:db8:abcd:1234::",
+		"garbage",
+		"",
 	})
 	if got, want := netsToStrings(v4), []string{"203.0.113.0/24", "10.0.0.5/32"}; !slices.Equal(got, want) {
 		t.Fatalf("v4 = %v, want %v", got, want)
@@ -195,10 +192,10 @@ func TestParseServerCIDRs(t *testing.T) {
 // written directly to the DB, or a compromised server).
 func TestParseServerCIDRsRejectsDangerousEntries(t *testing.T) {
 	v4, v6 := parseServerCIDRs([]string{
-		"0.0.0.0/0",     // default route — would allow every IPv4 source
-		"::/0",          // default route — would allow every IPv6 source
+		"0.0.0.0/0",
+		"::/0",
 		"::ffff:0:0/96", // v4-mapped prefix; ambiguous, renders as 0.0.0.0/0
-		"fe80::1%eth0",  // zoned link-local
+		"fe80::1%eth0",
 	})
 	if len(v4) != 0 || len(v6) != 0 {
 		t.Fatalf("dangerous entries were accepted: v4=%v v6=%v",
@@ -218,15 +215,11 @@ func TestParseServerCIDRsUnmapsV4MappedHost(t *testing.T) {
 	}
 }
 
-// TestSetServerCIDRsConsolidatesWithConfig verifies the whole merge: a locally
-// configured static net plus an overlapping server-pushed CIDR collapse into a
-// single non-overlapping entry in the effective static set.
 func TestSetServerCIDRsConsolidatesWithConfig(t *testing.T) {
 	m := &Manager{
 		baseNets4: []*net.IPNet{mustCIDR(t, "10.0.0.0/24")},
 		baseNets6: []*net.IPNet{mustCIDR(t, "2001:db8:1::/48")},
 	}
-	// Server pushes a supernet of the config v4 net and a fresh v6 net.
 	m.SetServerCIDRs([]string{"10.0.0.0/16", "2001:db8:2::/48"})
 
 	v4, v6 := m.staticNetsSnapshot()
@@ -237,7 +230,6 @@ func TestSetServerCIDRsConsolidatesWithConfig(t *testing.T) {
 		t.Fatalf("v6 = %v, want 2 disjoint /48s", got)
 	}
 
-	// Clearing server CIDRs falls back to config-only.
 	m.SetServerCIDRs(nil)
 	v4, _ = m.staticNetsSnapshot()
 	if got, want := netsToStrings(v4), []string{"10.0.0.0/24"}; !slices.Equal(got, want) {
