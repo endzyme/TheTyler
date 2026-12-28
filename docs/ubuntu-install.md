@@ -187,7 +187,7 @@ table inet filter {
 }
 ```
 
-The sync client creates and manages the `thetyler_allowlist` chain and the associated named set (`allowed_ips`) in the `inet filter` table. Do not define them manually — the sync client will own that state.
+The sync client creates and manages the `the_tyler_allowlist` chain and the `the_tyler_*` named sets in the `inet filter` table. Do not define them manually — the sync client will own that state.
 
 ---
 
@@ -421,8 +421,8 @@ systemctl restart thetyler
 
 ### Splitting the web app offsite
 
-If you later move the web app to a managed platform (Railway, Render, Fly.io)
-that deploys itself from GitHub, drop the web-app pair from `COMPONENTS` on the
+If you later move the web app to a platform that deploys itself from GitHub (an
+untested setup; see Hosting in [DESIGN.md](../DESIGN.md#hosting)), drop the web-app pair from `COMPONENTS` on the
 firewall host so the updater only manages the sync client:
 
 ```ini

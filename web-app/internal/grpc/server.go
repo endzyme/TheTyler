@@ -2,7 +2,6 @@ package grpc
 
 import (
 	"context"
-	"crypto/sha256"
 	"log"
 	"net"
 	"slices"
@@ -19,8 +18,8 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	tylerv1 "github.com/endzyme/the-tyler/proto/gen/tyler/v1"
+	"github.com/endzyme/the-tyler/web-app/internal/apikey"
 	"github.com/endzyme/the-tyler/web-app/internal/db"
-	"golang.org/x/crypto/bcrypt"
 )
 
 type contextKey string
@@ -315,9 +314,8 @@ func (s *Server) validateAPIKeyAndHash(ctx context.Context) (string, error) {
 		return "", status.Errorf(codes.Internal, "auth check failed")
 	}
 
-	digest := sha256.Sum256([]byte(s.apiKeySalt + key))
 	for _, hash := range hashes {
-		if err := bcrypt.CompareHashAndPassword([]byte(hash), digest[:]); err == nil {
+		if apikey.Matches(s.apiKeySalt, key, hash) {
 			return hash, nil
 		}
 	}

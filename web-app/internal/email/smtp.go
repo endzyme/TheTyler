@@ -23,9 +23,7 @@ func (m *smtpMailer) SendMagicLink(ctx context.Context, to, link string) error {
 		"Click the link below to authorize your IP address.\r\n"+
 			"This link expires in 15 minutes and can only be used once.\r\n"+
 			"\r\n"+
-			link+"\r\n"+
-			"\r\n"+
-			"Bookmark this link for future access requests.\r\n",
+			link+"\r\n",
 	)
 }
 
