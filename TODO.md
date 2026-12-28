@@ -1,68 +1,53 @@
 # TODO
 
+## Forwarded Ports (Docker)
+
+The nftables sync client filters only TCP traffic in the `input` chain, so ports published by Docker are not protected.
+
+- Optionally add the jump rule to the `forward` chain as well.
+- Match the port the client connected to. By the time traffic reaches `forward`, Docker has rewritten the destination to the container's own port (`ct original proto-dst` still holds the original).
+- Work out how this coexists with the rules Docker manages itself.
+- Decide whether to filter UDP at the same time, which HTTP/3 needs.
+
+## Sync Clients on Other Networks
+
+Designed for but never run. The sync client requires TLS, and the web app serves gRPC in plain text.
+
+- Run a sync client against a web app on another network, with a proxy such as Caddy terminating TLS in front of the gRPC port (`h2c` to the backend).
+- Check that long-lived streams survive the proxy's timeouts.
+- Document the working configuration in `docs/`, then remove the "not yet tested" notes from `README.md` and `DESIGN.md`.
+
 ## Kubernetes NetworkPolicy Sync Client
 
 A client that watches the Tyler gRPC stream and reconciles a Kubernetes `NetworkPolicy` (or `CiliumNetworkPolicy`) so that only allowlisted IPs can reach protected workloads without running nftables on every node.
 
-- Subscribe to `AllowlistService.Subscribe` and receive `AllowlistSnapshot` updates.
+- Move the stream and reconnect loop out of `nftables-sync-client/internal/syncer` into a module both clients can import.
 - On each snapshot, reconcile a `NetworkPolicy` in a target namespace:
-  - Build an `ipBlock` ingress rule from the current IP list.
-  - Use `kubectl apply --server-side` (SSA) to avoid last-write-wins conflicts.
+  - Build an `ipBlock` ingress rule from `ips` and `cidrs`.
+  - Use server-side apply to avoid last-write-wins conflicts.
 - Support `CiliumNetworkPolicy` as an alternative backend for clusters running Cilium.
 - Package as a small Go binary with a `Dockerfile` and a Helm chart (or plain Kustomize manifests).
-- Config via env vars: `TYLER_GRPC_ADDR`, `TYLER_API_KEY`, `TARGET_NAMESPACE`, `TARGET_POLICY_NAME`, `KUBECONFIG` (optional, falls back to in-cluster config).
-- See `nftables-sync-client/` for reference on gRPC subscription and reconnect logic.
+- Config via env vars, reusing `GRPC_SERVER` and `API_KEY`, plus `TARGET_NAMESPACE`, `TARGET_POLICY_NAME` and `KUBECONFIG` (optional, falls back to in-cluster config).
 
-## Installation & Operations Examples
+## Installation Examples
 
-### Systemd Units
+`docs/ubuntu-install.md` holds the systemd units and Caddy config inline. Possible additions:
 
-Currently only `examples/systemd/nftables-sync-client.service` exists. Add:
+- `examples/systemd/` units for the web app and sync client, with `ProtectSystem=strict`, `PrivateTmp=yes` and similar hardening.
+- `examples/docker-compose.yml` with the web app and Caddy, for trying it out locally.
 
-- `examples/systemd/thetyler.service` — unit for the web-app binary itself, with:
-  - `DynamicUser=yes` / `ProtectSystem=strict` / `PrivateTmp=yes` hardening directives
-  - `EnvironmentFile=/etc/thetyler/env` for secrets
-  - `StateDirectory=thetyler` so the SQLite database lands in `/var/lib/thetyler/`
-  - Restart-on-failure policy (`Restart=on-failure`, `RestartSec=5`)
-- `examples/systemd/thetyler-caddy.service` (or document using the stock `caddy.service`) — note on ordering with `After=caddy.service` if Caddy provides TLS termination.
+## Tests
 
-### Caddy Reverse Proxy
+`config` (web app), `session` and `token` have no tests of their own.
 
-`examples/Caddyfile` exists but should be expanded / documented:
+## Fixes
 
-- Show a complete production example with automatic HTTPS (`tls` directive).
-- Document the `trusted_proxies` setting so `X-Forwarded-For` is only accepted from Caddy (`TRUST_PROXY=true` in the web-app env).
-- Add a `handle /grpc` block (or a separate site block on port 9090) if gRPC is exposed externally — note that Caddy handles `h2c` natively.
-- Add a snippet for rate-limiting at the Caddy layer as a second line of defence.
+- **Removal race** — `authorize` and `home` check the user and save the IP in separate queries. An email removed in between leaves an active IP behind. Have `GetActiveIPs` return only IPs whose email is still authorized.
+- **Email expiry text** — the magic link email always says 15 minutes, whatever `TOKEN_EXPIRY_MINUTES` is set to.
 
-### Full Self-Hosted Walkthrough
+## Security Hardening
 
-`docs/self-hosted.md` exists but should cover:
-
-1. System user and directory setup (`useradd`, `/etc/thetyler/`, `/var/lib/thetyler/`).
-2. Installing the binary from a GitHub release (`curl` + `tar` + `install`).
-3. Writing `/etc/thetyler/env` (environment file with correct `chmod 600`).
-4. Enabling and starting the systemd units (`systemctl enable --now`).
-5. Caddy config and `systemctl reload caddy`.
-6. Enabling the nftables sync client unit and verifying the nftables set populates.
-7. Log inspection (`journalctl -u thetyler -f`).
-8. Upgrade procedure (replace binary, `systemctl restart thetyler`).
-
-### Additional Examples
-
-- `examples/docker-compose.yml` — already present; add a Caddy service to the compose file so a single `docker compose up` gives a fully TLS-terminated stack for local testing.
-- `examples/kubernetes/` — basic manifests: `Deployment`, `Service`, `Secret` (for env vars), and a `NetworkPolicy` that the sync client will manage.
-
-### Tests
-
-- Tests haven't been written
-
-## Security Hardening (from CVE review, deferred)
-
-Dependency/toolchain CVEs were cleared separately. These are code and config changes still to make:
-
-1. **Spoofable client IP** — with `TRUST_PROXY=true`, `extractIP` (`web-app/internal/handler/submit.go`) trusts the *leftmost* `X-Forwarded-For` entry. Safe behind stock Caddy (it overwrites XFF from untrusted clients), but proxies that append (nginx `$proxy_add_x_forwarded_for`, Railway, Render, Fly) let a client choose that value: an authorized user can allowlist an arbitrary IP and evade the per-IP submit rate limit. Use the rightmost entry or a configurable trusted-hop count.
+1. **Spoofable client IP** — with `TRUST_PROXY=true`, `extractIP` (`web-app/internal/handler/submit.go`) trusts the *leftmost* `X-Forwarded-For` entry. Safe behind stock Caddy (it overwrites XFF from untrusted clients), but proxies that append (such as nginx with `$proxy_add_x_forwarded_for`) let a client choose that value: an authorized user can allowlist an arbitrary IP and evade the per-IP submit rate limit. Use the rightmost entry or a configurable trusted-hop count.
 2. **Bind address** — HTTP `:8080` and plaintext gRPC `:9090` listen on all interfaces; only the host firewall keeps them private. Add bind-address config (default loopback when behind a proxy).
-3. **Release workflow** — `goreleaser/goreleaser-action@v6` runs with `contents: write` referenced by tag; pin third-party actions to commit SHAs.
+3. **Workflows** — actions are referenced by tag, including `goreleaser/goreleaser-action` in the release job, which has `contents: write`. Pin third-party actions to commit SHAs.
 4. **CSP** — `script-src` allows `https://unpkg.com` and `'unsafe-inline'`. Self-host htmx and move the inline admin script to a file so both can be dropped.
-5. **README** — "Application-Layer Rate Limiting" says the submit endpoint is not rate limited; `handler/ratelimit.go` limits it to 5 per 5 minutes per IP. Correct the docs.
