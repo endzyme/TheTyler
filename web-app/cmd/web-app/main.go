@@ -57,7 +57,13 @@ func securityHeaders(cfg *config.Config, next http.Handler) http.Handler {
 	})
 }
 
-const maintenanceInterval = time.Hour
+const (
+	maintenanceInterval = time.Hour
+	expiryNoticeTimeout = 30 * time.Second
+	// Caps all notices in one run, so that a stalled mail server cannot hold up
+	// the next run and the revocations it pushes.
+	expiryNoticesTimeout = 5 * time.Minute
+)
 
 func runMaintenance(ctx context.Context, database *db.DB, mailer email.Mailer, grpcSrv *internalgrpc.Server, cfg *config.Config) {
 	timer := time.NewTimer(time.Minute)
@@ -83,17 +89,25 @@ func runMaintenanceOnce(ctx context.Context, database *db.DB, mailer email.Maile
 	if err != nil {
 		log.Printf("maintenance: list expired: %v", err)
 	} else {
-		for _, addr := range emails {
-			if err := mailer.SendExpiryNotice(ctx, addr, cfg.BaseURL); err != nil {
+		batchCtx, cancel := context.WithTimeout(ctx, expiryNoticesTimeout)
+		defer cancel()
+		sent := 0
+		for i, addr := range emails {
+			if batchCtx.Err() != nil {
+				log.Printf("maintenance: out of time; leaving %d expiry notice(s) for the next run", len(emails)-i)
+				break
+			}
+			if err := sendExpiryNotice(batchCtx, mailer, addr, cfg.BaseURL); err != nil {
 				log.Printf("maintenance: send expiry notice to %q: %v", addr, err)
 				continue // leave unnotified so it retries on the next run
 			}
+			sent++
 			if err := database.MarkExpiredNotifiedForEmail(ctx, addr); err != nil {
 				log.Printf("maintenance: mark notified %q: %v", addr, err)
 			}
 		}
-		if len(emails) > 0 {
-			log.Printf("maintenance: sent expiry notices to %d recipient(s)", len(emails))
+		if sent > 0 {
+			log.Printf("maintenance: sent expiry notices to %d recipient(s)", sent)
 		}
 	}
 
@@ -102,6 +116,12 @@ func runMaintenanceOnce(ctx context.Context, database *db.DB, mailer email.Maile
 	if err := database.DeleteExpiredTokens(ctx, max(24*time.Hour, cfg.TokenExpiry)); err != nil {
 		log.Printf("maintenance: delete expired tokens: %v", err)
 	}
+}
+
+func sendExpiryNotice(ctx context.Context, mailer email.Mailer, addr, baseURL string) error {
+	ctx, cancel := context.WithTimeout(ctx, expiryNoticeTimeout)
+	defer cancel()
+	return mailer.SendExpiryNotice(ctx, addr, baseURL)
 }
 
 // version is the release version, injected at build time via -ldflags
