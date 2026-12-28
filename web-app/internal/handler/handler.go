@@ -115,7 +115,11 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 		w.Header().Set("Cache-Control", "public, max-age=86400")
 		w.Write(faviconSVG)
 	})
-	mux.HandleFunc("GET /", h.home)
+	mux.HandleFunc("GET /{$}", h.home)
+	// These URLs stay in the address bar after a form post, so reloading or
+	// bookmarking them must still lead somewhere.
+	mux.Handle("GET /submit", http.RedirectHandler("/", http.StatusSeeOther))
+	mux.Handle("GET /authorize", http.RedirectHandler("/", http.StatusSeeOther))
 	mux.HandleFunc("POST /submit", h.submit)
 	mux.HandleFunc("GET /verify", h.verify)
 	mux.HandleFunc("POST /authorize", h.requireCSRF(h.authorize))

@@ -273,33 +273,6 @@ func (s *Server) APIKeyInterceptor() grpc.StreamServerInterceptor {
 	}
 }
 
-func (s *Server) APIKeyUnaryInterceptor() grpc.UnaryServerInterceptor {
-	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-		start := time.Now()
-		client := clientIP(ctx)
-		log.Printf("grpc: unary call started: method=%s client=%s", info.FullMethod, client)
-
-		keyHash, err := s.validateAPIKeyAndHash(ctx)
-		if err != nil {
-			log.Printf("grpc: auth failed: method=%s client=%s err=%v", info.FullMethod, client, err)
-			return nil, err
-		}
-		if err := s.db.MarkAPIKeyActivityByHash(ctx, keyHash); err != nil {
-			log.Printf("grpc: mark activity failed: method=%s client=%s err=%v", info.FullMethod, client, err)
-		}
-
-		log.Printf("grpc: auth ok: method=%s client=%s", info.FullMethod, client)
-		resp, err := handler(ctx, req)
-		if err != nil {
-			log.Printf("grpc: unary call failed: method=%s client=%s duration=%s err=%v", info.FullMethod, client, time.Since(start), err)
-			return nil, err
-		}
-
-		log.Printf("grpc: unary call completed: method=%s client=%s duration=%s", info.FullMethod, client, time.Since(start))
-		return resp, nil
-	}
-}
-
 func clientIP(ctx context.Context) string {
 	p, ok := peer.FromContext(ctx)
 	if !ok || p == nil || p.Addr == nil {

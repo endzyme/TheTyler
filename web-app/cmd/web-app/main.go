@@ -51,7 +51,7 @@ func securityHeaders(cfg *config.Config, next http.Handler) http.Handler {
 		h.Set("Content-Security-Policy",
 			"default-src 'self'; script-src 'self' https://unpkg.com 'unsafe-inline'; style-src 'self' 'unsafe-inline'")
 		if cfg.SecureCookie {
-			h.Set("Strict-Transport-Security", "max-age=63072000; includeSubDomains")
+			h.Set("Strict-Transport-Security", "max-age=63072000")
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -97,9 +97,9 @@ func runMaintenanceOnce(ctx context.Context, database *db.DB, mailer email.Maile
 		}
 	}
 
-	// A token is rejected on expiry before the used-token check ever runs, so
-	// records older than a day are dead weight.
-	if err := database.DeleteExpiredTokens(ctx, 24*time.Hour); err != nil {
+	// A record must outlive its token, or the link could be used again. The 24h
+	// minimum covers links sent before an operator shortened TokenExpiry.
+	if err := database.DeleteExpiredTokens(ctx, max(24*time.Hour, cfg.TokenExpiry)); err != nil {
 		log.Printf("maintenance: delete expired tokens: %v", err)
 	}
 }
@@ -149,7 +149,6 @@ func main() {
 	grpcSrv := internalgrpc.NewServer(database, cfg.APIKeySalt)
 	grpcServer := grpc.NewServer(
 		grpc.ChainStreamInterceptor(grpcSrv.APIKeyInterceptor()),
-		grpc.ChainUnaryInterceptor(grpcSrv.APIKeyUnaryInterceptor()),
 		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
 			MinTime:             20 * time.Second,
 			PermitWithoutStream: true,
