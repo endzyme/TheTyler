@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"log"
 	"net"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -26,18 +27,21 @@ type contextKey string
 
 const apiKeyHashContextKey contextKey = "grpc_api_key_hash"
 
+const (
+	snapshotBuildTimeout = 5 * time.Second
+	snapshotRetryDelay   = time.Second
+)
+
 type subscriber struct {
-	ch          chan *tylerv1.AllowlistSnapshot
+	// Holds at most one pending signal. The snapshot is read from the database
+	// after the signal is taken, so one signal covers any number of changes.
+	changed     chan struct{}
 	keyHash     string
 	client      string
 	version     string
 	connectedAt time.Time
 }
 
-// ClientConn describes a single live sync-client connection, for admin display.
-// Connections have no stable identity beyond the source IP and the version the
-// client reported, so these are point-in-time facts about an open stream, not a
-// persistent client record.
 type ClientConn struct {
 	IP          string
 	Version     string
@@ -77,36 +81,20 @@ func (s *Server) Subscribe(req *tylerv1.SubscribeRequest, stream tylerv1.Allowli
 	ctx := stream.Context()
 	keyHash, _ := apiKeyHashFromContext(ctx)
 
-	// Build and send initial snapshot, scoped to this connection's API key.
-	ips, err := s.buildActiveIPs(ctx)
-	if err != nil {
-		log.Printf("grpc: subscribe: build snapshot failed: client=%s err=%v", clientIP(ctx), err)
-		return status.Errorf(codes.Internal, "build snapshot: %v", err)
-	}
-	cidrs, err := s.cidrsForKeyHash(ctx, keyHash)
-	if err != nil {
-		log.Printf("grpc: subscribe: build snapshot failed: client=%s err=%v", clientIP(ctx), err)
-		return status.Errorf(codes.Internal, "build snapshot: %v", err)
-	}
-	snap := s.snapshotFor(ips, cidrs)
-	if err := stream.Send(snap); err != nil {
-		log.Printf("grpc: subscribe: initial send failed: client=%s err=%v", clientIP(ctx), err)
-		return err
-	}
-
-	// Register subscriber
-	ch := make(chan *tylerv1.AllowlistSnapshot, 4)
 	client := clientIP(ctx)
-	s.mu.Lock()
-	id := s.nextID
-	s.nextID++
-	s.subscribers[id] = &subscriber{
-		ch:          ch,
+	sub := &subscriber{
+		changed:     make(chan struct{}, 1),
 		keyHash:     keyHash,
 		client:      client,
 		version:     req.GetClientVersion(),
 		connectedAt: time.Now().UTC(),
 	}
+
+	// Must precede the first snapshot, or a change made in between is missed.
+	s.mu.Lock()
+	id := s.nextID
+	s.nextID++
+	s.subscribers[id] = sub
 	s.mu.Unlock()
 	log.Printf("grpc: subscriber registered: id=%d method=%s client=%s", id, "/tyler.v1.AllowlistService/Subscribe", client)
 
@@ -118,19 +106,31 @@ func (s *Server) Subscribe(req *tylerv1.SubscribeRequest, stream tylerv1.Allowli
 	}()
 
 	for {
+		var retry <-chan time.Time
+		snap, keyActive, err := s.buildSnapshot(ctx, keyHash)
+		if err != nil {
+			// Retry on the open stream: a client whose key was just disabled
+			// could not reconnect to learn that its CIDRs are gone.
+			log.Printf("grpc: subscribe: build snapshot failed, will retry: client=%s err=%v", client, err)
+			retry = time.After(snapshotRetryDelay)
+		} else {
+			if err := stream.Send(snap); err != nil {
+				log.Printf("grpc: subscribe: stream send failed: client=%s err=%v", client, err)
+				return err
+			}
+			if !keyActive {
+				log.Printf("grpc: closing stream with revoked key: id=%d client=%s", id, client)
+				return nil
+			}
+		}
+
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-s.shutdownCh:
 			return nil
-		case snap, ok := <-ch:
-			if !ok {
-				return nil
-			}
-			if err := stream.Send(snap); err != nil {
-				log.Printf("grpc: subscribe: stream send failed: client=%s err=%v", clientIP(ctx), err)
-				return err
-			}
+		case <-sub.changed:
+		case <-retry:
 		}
 	}
 }
@@ -141,13 +141,12 @@ func (s *Server) Shutdown() {
 	})
 }
 
-// NotifyAll pushes a fresh snapshot to every connected subscriber. Use this
-// when the global user allowlist changes.
+// NotifyAll makes every stream send a fresh snapshot. It never blocks. Call it
+// after the change is committed.
 func (s *Server) NotifyAll() { s.notify("") }
 
-// NotifyKeyHash pushes a fresh snapshot to only the subscribers connected with
-// the given API key hash. Use this when an operator changes one key's CIDRs, so
-// unrelated clients are not disturbed. A blank keyHash is a no-op.
+// NotifyKeyHash is NotifyAll for one key's streams. If the key is no longer
+// active, each stream closes after sending a last snapshot without its CIDRs.
 func (s *Server) NotifyKeyHash(keyHash string) {
 	if keyHash == "" {
 		return
@@ -155,91 +154,21 @@ func (s *Server) NotifyKeyHash(keyHash string) {
 	s.notify(keyHash)
 }
 
-// notify pushes a fresh snapshot to connected subscribers: all of them when
-// keyHash is empty, otherwise only those connected with that key.
-//
-// The global IP list is shared but each key's operator CIDRs differ, so one
-// snapshot is assembled per distinct key hash. That assembly happens *before*
-// the subscriber lock is taken — holding s.mu across per-key database queries
-// would block Subscribe registration, subscriber teardown, and revoked-client
-// disconnection for as long as SQLite is busy.
 func (s *Server) notify(keyHash string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	ips, err := s.buildActiveIPs(ctx)
-	if err != nil {
-		log.Printf("grpc: notify: build snapshot: %v", err)
-		return
-	}
-
-	hashes := s.subscribedKeyHashes(keyHash)
-	if len(hashes) == 0 {
-		return
-	}
-
-	byKey := make(map[string]*tylerv1.AllowlistSnapshot, len(hashes))
-	for h := range hashes {
-		cidrs, err := s.cidrsForKeyHash(ctx, h)
-		if err != nil {
-			// Skip this key rather than delivering a snapshot with no CIDRs. An
-			// empty list is not "unknown" to the client — it is an instruction
-			// to remove the operator networks from its firewall, so shipping one
-			// on a transient database error would revoke live access. Leaving
-			// the client on its previous snapshot is the fail-open choice.
-			log.Printf("grpc: notify: skipping key with cidr lookup error: %v", err)
-			continue
-		}
-		byKey[h] = s.snapshotFor(ips, cidrs)
-	}
-
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	delivered := 0
-	dropped := 0
 	for _, sub := range s.subscribers {
 		if keyHash != "" && sub.keyHash != keyHash {
-			continue
-		}
-		// Absent when this key's lookup failed above, or when the subscriber
-		// connected after the hashes were sampled — the latter already received
-		// a fresh snapshot when it subscribed.
-		snap, ok := byKey[sub.keyHash]
-		if !ok {
 			continue
 		}
 		select {
-		case sub.ch <- snap:
-			delivered++
+		case sub.changed <- struct{}{}:
 		default:
-			// Subscriber is slow; drop this update (they'll get the next one)
-			dropped++
 		}
 	}
-
-	log.Printf("grpc: notify: snapshot sent: ips=%d keys=%d delivered=%d dropped=%d", len(ips), len(byKey), delivered, dropped)
 }
 
-// subscribedKeyHashes returns the set of distinct key hashes currently
-// subscribed, optionally narrowed to a single hash. It holds the lock only long
-// enough to read the map.
-func (s *Server) subscribedKeyHashes(keyHash string) map[string]struct{} {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	hashes := make(map[string]struct{})
-	for _, sub := range s.subscribers {
-		if keyHash != "" && sub.keyHash != keyHash {
-			continue
-		}
-		hashes[sub.keyHash] = struct{}{}
-	}
-	return hashes
-}
-
-// ConnectedSubscriberCountsByKeyHash returns a snapshot of currently-connected
-// subscriber counts grouped by API key hash.
 func (s *Server) ConnectedSubscriberCountsByKeyHash() map[string]int {
 	counts := map[string]int{}
 
@@ -256,11 +185,6 @@ func (s *Server) ConnectedSubscriberCountsByKeyHash() map[string]int {
 	return counts
 }
 
-// ConnectedClientsByKeyHash returns the currently-connected sync clients grouped
-// by API key hash. Within each key the connections are ordered oldest-first
-// (by connect time, then source IP) so the admin display is stable across
-// renders. Each entry reflects one live stream — a client that reconnects
-// appears as a new entry.
 func (s *Server) ConnectedClientsByKeyHash() map[string][]ClientConn {
 	out := map[string][]ClientConn{}
 
@@ -289,76 +213,34 @@ func (s *Server) ConnectedClientsByKeyHash() map[string][]ClientConn {
 	return out
 }
 
-// DisconnectRevokedSubscribers disconnects currently-subscribed stream clients
-// whose API key has been revoked.
-func (s *Server) DisconnectRevokedSubscribers(ctx context.Context) {
+// An empty list tells the client to remove those networks from its firewall, so
+// any query error must fail the whole snapshot.
+func (s *Server) buildSnapshot(ctx context.Context, keyHash string) (snap *tylerv1.AllowlistSnapshot, keyActive bool, err error) {
+	ctx, cancel := context.WithTimeout(ctx, snapshotBuildTimeout)
+	defer cancel()
+
+	// Must precede the CIDR query, which returns none for a disabled key. In the
+	// other order a key disabled in between would get its CIDRs, then a close.
 	activeHashes, err := s.db.ListActiveKeyHashes(ctx)
 	if err != nil {
-		log.Printf("grpc: disconnect revoked: list active hashes failed: %v", err)
-		return
+		return nil, false, err
 	}
-
-	active := make(map[string]struct{}, len(activeHashes))
-	for _, hash := range activeHashes {
-		active[hash] = struct{}{}
-	}
-
-	disconnected := 0
-	s.mu.Lock()
-	for id, sub := range s.subscribers {
-		if sub == nil || sub.keyHash == "" {
-			continue
-		}
-		if _, ok := active[sub.keyHash]; ok {
-			continue
-		}
-		delete(s.subscribers, id)
-		close(sub.ch)
-		disconnected++
-		log.Printf("grpc: disconnected subscriber with revoked key: id=%d client=%s", id, sub.client)
-	}
-	s.mu.Unlock()
-
-	if disconnected > 0 {
-		log.Printf("grpc: disconnect revoked complete: disconnected=%d", disconnected)
-	}
-}
-
-// buildActiveIPs returns the global set of live user-authorized IPs shared by
-// every client.
-func (s *Server) buildActiveIPs(ctx context.Context) ([]string, error) {
 	ips, err := s.db.GetActiveIPs(ctx)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	if ips == nil {
-		ips = []string{}
+	cidrs, err := s.db.ListCIDRsForKeyHash(ctx, keyHash)
+	if err != nil {
+		return nil, false, err
 	}
-	return ips, nil
-}
 
-// cidrsForKeyHash returns the operator CIDRs assigned to keyHash. A lookup
-// error is returned rather than swallowed: callers must not ship a snapshot
-// with an empty CIDR list on failure, because the client reads that as an
-// instruction to remove those networks from its firewall.
-func (s *Server) cidrsForKeyHash(ctx context.Context, keyHash string) ([]string, error) {
-	if keyHash == "" {
-		return nil, nil
-	}
-	return s.db.ListCIDRsForKeyHash(ctx, keyHash)
-}
-
-// snapshotFor assembles a snapshot message from a shared IP list and a key's
-// CIDRs, stamped with the current time.
-func (s *Server) snapshotFor(ips, cidrs []string) *tylerv1.AllowlistSnapshot {
 	return &tylerv1.AllowlistSnapshot{
 		Ips:         ips,
 		Cidrs:       cidrs,
 		GeneratedAt: timestamppb.New(time.Now().UTC()),
-	}
+	}, slices.Contains(activeHashes, keyHash), nil
 }
 
-// APIKeyInterceptor returns a gRPC stream interceptor that validates Bearer API keys.
 func (s *Server) APIKeyInterceptor() grpc.StreamServerInterceptor {
 	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
 		start := time.Now()
@@ -391,7 +273,6 @@ func (s *Server) APIKeyInterceptor() grpc.StreamServerInterceptor {
 	}
 }
 
-// APIKeyUnaryInterceptor returns a gRPC unary interceptor that validates Bearer API keys.
 func (s *Server) APIKeyUnaryInterceptor() grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		start := time.Now()

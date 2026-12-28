@@ -25,8 +25,6 @@ func TestNormalizeClientIP(t *testing.T) {
 	}
 }
 
-// Two distinct /128 addresses inside the same /64 must normalize to the same
-// allowlist key, so a client's rotating privacy address stays authorized.
 func TestNormalizeClientIPStableAcrossRotation(t *testing.T) {
 	a := normalizeClientIP("2001:db8:1:2:aaaa:bbbb:cccc:dddd")
 	b := normalizeClientIP("2001:db8:1:2:1111:2222:3333:4444")

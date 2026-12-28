@@ -33,7 +33,6 @@ func (h *Handler) submit(w http.ResponseWriter, r *http.Request) {
 		})
 	}()
 
-	// Rate limit by IP to prevent email spam abuse.
 	ip := extractIP(r, h.cfg.TrustProxy)
 	if ip == "" || !h.submitLimiter.allow(ip) {
 		return
@@ -54,7 +53,6 @@ func (h *Handler) submit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !authorized {
-		// Silently do nothing — don't reveal whether email is authorized
 		return
 	}
 
@@ -79,15 +77,10 @@ func (h *Handler) submit(w http.ResponseWriter, r *http.Request) {
 	}()
 }
 
-// extractIP returns the normalized allowlist key for the request's client:
-// an IPv4 address is returned canonicalized (e.g. "203.0.113.7"), while an
-// IPv6 address is reduced to its /64 prefix in CIDR form (e.g.
-// "2001:db8:abcd:1234::/64"). Returns "" if no valid client IP can be found.
 func extractIP(r *http.Request, trustProxy bool) string {
 	if trustProxy {
 		xff := r.Header.Get("X-Forwarded-For")
 		if xff != "" {
-			// Take the first (client) IP
 			parts := strings.SplitN(xff, ",", 2)
 			if key := normalizeClientIP(strings.TrimSpace(parts[0])); key != "" {
 				return key
@@ -97,27 +90,20 @@ func extractIP(r *http.Request, trustProxy bool) string {
 
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
-		// No port present
 		return normalizeClientIP(r.RemoteAddr)
 	}
 	return normalizeClientIP(host)
 }
 
-// normalizeClientIP converts a raw source-IP string into the canonical
-// allowlist key. IPv4 addresses are returned as a single host; IPv6 addresses
-// are masked to ipv6PrefixBits and returned as a CIDR prefix. Returns "" if raw
-// is not a valid IP address.
 func normalizeClientIP(raw string) string {
 	addr, err := netip.ParseAddr(raw)
 	if err != nil {
 		return ""
 	}
-	// Collapse IPv4-mapped IPv6 (e.g. "::ffff:203.0.113.7") to plain IPv4.
 	addr = addr.Unmap()
 	if addr.Is4() {
 		return addr.String()
 	}
-	// Drop any zone identifier before masking; a public client never carries one.
 	prefix, err := addr.WithZone("").Prefix(ipv6PrefixBits)
 	if err != nil {
 		return ""
