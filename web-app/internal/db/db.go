@@ -30,9 +30,7 @@ type IPRecord struct {
 	Email    string
 	IP       string
 	AuthedAt time.Time
-	// Expired reports whether the record has aged past the configured TTL.
-	// It is a derived field, populated by read methods, not a stored column.
-	Expired bool
+	Expired  bool
 }
 
 type APIKey struct {
@@ -44,9 +42,6 @@ type APIKey struct {
 	LastActionAt *time.Time
 }
 
-// APIKeyCIDR is an operator-assigned network scoped to a single API key. Unlike
-// user IP records it is not tied to an email and has no TTL — it is a permanent
-// allowlist grant pushed to whichever sync client authenticates with that key.
 type APIKeyCIDR struct {
 	ID        int64
 	APIKeyID  int64
@@ -56,7 +51,6 @@ type APIKeyCIDR struct {
 
 func Open(dsn string, ipTTLDays int) (*DB, error) {
 	dir := filepath.Dir(dsn)
-	// Strip file: prefix and query params for directory creation
 	dirPath := dir
 	if len(dirPath) > 5 && dirPath[:5] == "file:" {
 		dirPath = dirPath[5:]
@@ -72,8 +66,7 @@ func Open(dsn string, ipTTLDays int) (*DB, error) {
 		return nil, fmt.Errorf("db: open: %w", err)
 	}
 
-	// SQLite WAL mode works best with a single writer connection for HTTP handlers
-	// and multiple readers for gRPC. Set max open connections sensibly.
+	// SQLite WAL mode works best with a single writer connection.
 	sqlDB.SetMaxOpenConns(1)
 
 	db := &DB{sql: sqlDB, ipTTLDays: ipTTLDays}
@@ -159,10 +152,6 @@ WHERE disabled_at IS NULL AND revoked_at IS NOT NULL
 	return nil
 }
 
-// migrateIPRecords adds the expiry_notified_at column, collapses any duplicate
-// (email, ip) rows left over from before uniqueness was enforced (keeping the
-// most recent authorization), and adds a UNIQUE index on (email, ip) so a user
-// can only ever hold a single record per IP.
 func (d *DB) migrateIPRecords() error {
 	if err := d.ensureColumn("ip_records", "expiry_notified_at", "DATETIME"); err != nil {
 		return err
@@ -234,8 +223,6 @@ func (d *DB) tableHasColumn(table, name string) (bool, error) {
 	return false, nil
 }
 
-// Emails
-
 func (d *DB) IsEmailAuthorized(ctx context.Context, email string) (bool, error) {
 	var count int
 	err := d.sql.QueryRowContext(ctx,
@@ -251,10 +238,6 @@ func (d *DB) AddAuthorizedEmail(ctx context.Context, email string) error {
 	return err
 }
 
-// RemoveAuthorizedEmail de-authorizes an email and revokes its access by also
-// deleting all of that email's IP records in the same transaction. Callers
-// should push a fresh snapshot afterwards so the firewall drops the removed
-// IPs immediately rather than at TTL.
 func (d *DB) RemoveAuthorizedEmail(ctx context.Context, email string) error {
 	tx, err := d.sql.BeginTx(ctx, nil)
 	if err != nil {
@@ -298,13 +281,6 @@ func (d *DB) ListAuthorizedEmails(ctx context.Context) ([]AuthorizedEmail, error
 	return out, rows.Err()
 }
 
-// IPs
-
-// UpsertIPRecord authorizes (or re-authorizes) an (email, ip) combination.
-// A user holds at most one record per IP: a first authorization inserts a row,
-// and any subsequent authorization or refresh updates the existing row's
-// timestamp in place rather than adding a duplicate. Refreshing also clears any
-// prior expiry notification so the record can be notified again if it lapses.
 func (d *DB) UpsertIPRecord(ctx context.Context, email, ip string) error {
 	_, err := d.sql.ExecContext(ctx, `
 INSERT INTO ip_records (email, ip, authed_at, expiry_notified_at)
@@ -337,9 +313,6 @@ func (d *DB) GetActiveIPs(ctx context.Context) ([]string, error) {
 	return ips, rows.Err()
 }
 
-// GetIPRecord returns the record for a specific (email, ip) combination, or
-// nil if the user has never authorized that IP. The returned record's Expired
-// field reflects whether it has aged past the TTL.
 func (d *DB) GetIPRecord(ctx context.Context, email, ip string) (*IPRecord, error) {
 	var r IPRecord
 	var authedStr string
@@ -383,9 +356,6 @@ FROM ip_records ORDER BY authed_at DESC`, d.ipTTLDays),
 	return out, rows.Err()
 }
 
-// RemoveIPRecord deletes a single (email, ip) authorization. Because each user
-// holds at most one record per IP, this removes exactly one combination and
-// leaves any other user's authorization of the same IP intact.
 func (d *DB) RemoveIPRecord(ctx context.Context, email, ip string) error {
 	_, err := d.sql.ExecContext(ctx,
 		`DELETE FROM ip_records WHERE email = ? AND ip = ?`, email, ip,
@@ -393,10 +363,6 @@ func (d *DB) RemoveIPRecord(ctx context.Context, email, ip string) error {
 	return err
 }
 
-// ListExpiredUnnotifiedEmails returns the distinct emails that have at least
-// one record which has aged past the TTL and has not yet had an expiry
-// notification sent. Emails no longer on the authorized list are excluded — a
-// user an admin has removed should not be invited back to refresh.
 func (d *DB) ListExpiredUnnotifiedEmails(ctx context.Context) ([]string, error) {
 	rows, err := d.sql.QueryContext(ctx,
 		fmt.Sprintf(`SELECT DISTINCT ip_records.email FROM ip_records
@@ -420,10 +386,8 @@ WHERE ip_records.expiry_notified_at IS NULL
 	return emails, rows.Err()
 }
 
-// MarkExpiredNotifiedForEmail stamps expiry_notified_at on all of an email's
-// currently-expired, not-yet-notified records. Records that have since been
-// refreshed (and are no longer expired) are left untouched so they can be
-// notified again if they lapse later.
+// Records that have since been refreshed (and are no longer expired) are left
+// untouched so they can be notified again if they lapse later.
 func (d *DB) MarkExpiredNotifiedForEmail(ctx context.Context, email string) error {
 	_, err := d.sql.ExecContext(ctx,
 		fmt.Sprintf(`UPDATE ip_records
@@ -435,8 +399,6 @@ WHERE email = ?
 	)
 	return err
 }
-
-// Tokens
 
 func (d *DB) MarkTokenUsed(ctx context.Context, tokenHash string) error {
 	_, err := d.sql.ExecContext(ctx,
@@ -463,8 +425,6 @@ func (d *DB) DeleteExpiredTokens(ctx context.Context, olderThan time.Duration) e
 	)
 	return err
 }
-
-// API Keys
 
 func (d *DB) CreateAPIKey(ctx context.Context, name, keyHash string) (int64, error) {
 	res, err := d.sql.ExecContext(ctx,
@@ -524,8 +484,6 @@ func (d *DB) EnableAPIKey(ctx context.Context, id int64) error {
 	return err
 }
 
-// DeleteDisabledAPIKey deletes a disabled key and, in the same transaction, all
-// operator CIDRs assigned to it so no orphaned grants are left behind.
 func (d *DB) DeleteDisabledAPIKey(ctx context.Context, id int64) error {
 	tx, err := d.sql.BeginTx(ctx, nil)
 	if err != nil {
@@ -539,7 +497,6 @@ func (d *DB) DeleteDisabledAPIKey(ctx context.Context, id int64) error {
 	if err != nil {
 		return err
 	}
-	// Only clear CIDRs when a key was actually deleted (it was disabled).
 	if n, _ := res.RowsAffected(); n > 0 {
 		if _, err := tx.ExecContext(ctx,
 			`DELETE FROM api_key_cidrs WHERE api_key_id = ?`, id,
@@ -551,11 +508,6 @@ func (d *DB) DeleteDisabledAPIKey(ctx context.Context, id int64) error {
 	return tx.Commit()
 }
 
-// API Key CIDRs
-
-// AddAPIKeyCIDR assigns an operator network to a key. The cidr should already be
-// canonicalized (masked) by the caller. Duplicate (api_key_id, cidr) pairs are
-// ignored so re-adding is a no-op.
 func (d *DB) AddAPIKeyCIDR(ctx context.Context, keyID int64, cidr string) error {
 	_, err := d.sql.ExecContext(ctx,
 		`INSERT OR IGNORE INTO api_key_cidrs (api_key_id, cidr) VALUES (?, ?)`,
@@ -564,7 +516,6 @@ func (d *DB) AddAPIKeyCIDR(ctx context.Context, keyID int64, cidr string) error 
 	return err
 }
 
-// RemoveAPIKeyCIDR removes a single assigned network from a key.
 func (d *DB) RemoveAPIKeyCIDR(ctx context.Context, keyID int64, cidr string) error {
 	_, err := d.sql.ExecContext(ctx,
 		`DELETE FROM api_key_cidrs WHERE api_key_id = ? AND cidr = ?`,
@@ -573,8 +524,6 @@ func (d *DB) RemoveAPIKeyCIDR(ctx context.Context, keyID int64, cidr string) err
 	return err
 }
 
-// ListAPIKeyCIDRsByKeyID returns all assigned CIDRs grouped by API key id, for
-// rendering the admin panel in a single query.
 func (d *DB) ListAPIKeyCIDRsByKeyID(ctx context.Context) (map[int64][]string, error) {
 	rows, err := d.sql.QueryContext(ctx,
 		`SELECT api_key_id, cidr FROM api_key_cidrs ORDER BY cidr`,
@@ -596,9 +545,6 @@ func (d *DB) ListAPIKeyCIDRsByKeyID(ctx context.Context) (map[int64][]string, er
 	return out, rows.Err()
 }
 
-// ListCIDRsForKeyHash returns the operator CIDRs assigned to the key with the
-// given bcrypt key hash. Used at snapshot-build time, where the subscriber is
-// known only by its key hash. A disabled key contributes no CIDRs.
 func (d *DB) ListCIDRsForKeyHash(ctx context.Context, keyHash string) ([]string, error) {
 	rows, err := d.sql.QueryContext(ctx,
 		`SELECT c.cidr FROM api_key_cidrs c
@@ -623,9 +569,6 @@ ORDER BY c.cidr`,
 	return cidrs, rows.Err()
 }
 
-// GetAPIKeyHash returns the bcrypt key hash for the key with the given id, or
-// an empty string if no such key exists. Used to target snapshot pushes at the
-// subscribers connected with a specific key after its CIDRs change.
 func (d *DB) GetAPIKeyHash(ctx context.Context, id int64) (string, error) {
 	var hash string
 	err := d.sql.QueryRowContext(ctx,

@@ -8,8 +8,6 @@ import (
 	"strings"
 )
 
-// PortRange represents a contiguous range of TCP/UDP ports [Start, End].
-// A single port is represented as Start == End.
 type PortRange struct {
 	Start uint16
 	End   uint16
@@ -22,48 +20,18 @@ func (r PortRange) String() string {
 	return fmt.Sprintf("%d-%d", r.Start, r.End)
 }
 
-// Config holds all runtime configuration for the nftables-sync-client.
 type Config struct {
-	// GRPCServer is the address of the web app's gRPC server (e.g. "example.com:443").
-	// Required; read from GRPC_SERVER.
-	GRPCServer string
-
-	// DevAllowInsecureGRPC allows plaintext (non-TLS) gRPC connections.
-	// Intended for local development only. Optional; read from DEV_ALLOW_INSECURE_GRPC.
-	DevAllowInsecureGRPC bool
-
-	// APIKey is the pre-shared secret sent as a Bearer token on every RPC.
-	// Required; read from API_KEY.
-	APIKey string
-
-	// EnsureIntervalSeconds controls how often the periodic ensure() goroutine
-	// re-validates the nftables structure. Default 300.
+	GRPCServer            string
+	DevAllowInsecureGRPC  bool
+	APIKey                string
 	EnsureIntervalSeconds int
-
-	// NFTTable is the nftables table in "family name" form (e.g. "inet filter").
-	// Default "inet filter".
-	NFTTable string
-
-	// NFTPorts is the raw port spec string, e.g. "8920" or "8092,9080-9081,8922-8925".
-	// Default "8920".
-	NFTPorts string
-
-	// Ports is the parsed form of NFTPorts. Populated by Load().
-	Ports []PortRange
-
-	// AlwaysAllowIPs is a comma-separated list of IPv4 addresses and/or CIDR
-	// blocks that are permanently allowed regardless of what the gRPC server
-	// sends. Useful for local networks or operator IPs that must never be
-	// locked out. Optional; read from ALWAYS_ALLOW_IPS.
-	// Examples: "10.0.0.1", "10.0.0.1,192.168.0.0/24"
-	AlwaysAllowIPs string
-
-	// StaticNets is the parsed form of AlwaysAllowIPs. Populated by Load().
-	StaticNets []*net.IPNet
+	NFTTable              string
+	NFTPorts              string
+	Ports                 []PortRange
+	AlwaysAllowIPs        string
+	StaticNets            []*net.IPNet
 }
 
-// Load reads configuration from environment variables, applies defaults, and
-// validates that all required fields are set.
 func Load() (*Config, error) {
 	cfg := &Config{
 		EnsureIntervalSeconds: 300,
@@ -117,8 +85,6 @@ func Load() (*Config, error) {
 	return cfg, nil
 }
 
-// parsePortSpecs parses a comma-separated list of port specs.
-// Each spec is either a single port ("8920") or a range ("9080-9081").
 func parsePortSpecs(s string) ([]PortRange, error) {
 	var ranges []PortRange
 	for _, part := range strings.Split(s, ",") {
@@ -162,11 +128,7 @@ func parsePort(s string) (uint16, error) {
 	return uint16(n), nil
 }
 
-// parseStaticNets parses a comma-separated list of IPv4/IPv6 addresses and/or
-// CIDR blocks. Plain addresses with no slash are treated as a single host (/32
-// for IPv4, /128 for IPv6). Host bits in a CIDR are silently masked
-// (e.g. "10.0.0.5/24" → 10.0.0.0/24). Both address families are accepted; the
-// manager routes each entry to the matching family's nftables set.
+// Host bits in a CIDR are silently masked (e.g. "10.0.0.5/24" → 10.0.0.0/24).
 func parseStaticNets(s string) ([]*net.IPNet, error) {
 	var nets []*net.IPNet
 	for _, part := range strings.Split(s, ",") {
@@ -174,8 +136,6 @@ func parseStaticNets(s string) ([]*net.IPNet, error) {
 		if part == "" {
 			continue
 		}
-		// No slash → treat as a single-host entry. The host length depends on
-		// the address family, so resolve it by parsing the bare address first.
 		if !strings.ContainsRune(part, '/') {
 			ip := net.ParseIP(part)
 			if ip == nil {

@@ -1,7 +1,5 @@
 // Package syncer implements the gRPC subscription loop that connects to the
-// web app, receives AllowlistSnapshot messages, and hands them to the nft
-// Manager. It reconnects automatically with exponential backoff and leaves
-// existing nftables rules intact on any error (fail-open).
+// web app. It leaves existing nftables rules intact on any error (fail-open).
 package syncer
 
 import (
@@ -26,8 +24,6 @@ import (
 	"github.com/endzyme/the-tyler/nftables-sync-client/internal/nft"
 )
 
-// bearerToken implements credentials.PerRPCCredentials and injects an
-// "authorization: Bearer <token>" header into every outgoing RPC call.
 type bearerToken struct {
 	token      string
 	requireTLS bool
@@ -39,21 +35,17 @@ func (b bearerToken) GetRequestMetadata(_ context.Context, _ ...string) (map[str
 	}, nil
 }
 
-// RequireTransportSecurity ensures the token is only sent over TLS.
 func (b bearerToken) RequireTransportSecurity() bool { return b.requireTLS }
 
-// Syncer manages the gRPC subscription loop and the periodic ensure goroutine.
 type Syncer struct {
 	cfg       *config.Config
 	nft       *nft.Manager
-	version   string // build version, reported to the server on subscribe
+	version   string
 	lastMu    sync.Mutex
 	lastIPs   []string // last received user IPs, nil until first message
-	lastCIDRs []string // last received operator CIDRs for this key
+	lastCIDRs []string
 }
 
-// New constructs a Syncer. version is the client's build version, reported to
-// the web app on each subscribe so operators can see it on the admin panel.
 func New(cfg *config.Config, nftMgr *nft.Manager, version string) *Syncer {
 	return &Syncer{
 		cfg:     cfg,
@@ -62,7 +54,6 @@ func New(cfg *config.Config, nftMgr *nft.Manager, version string) *Syncer {
 	}
 }
 
-// Run starts the sync loop and blocks until ctx is cancelled, returning nil.
 func (s *Syncer) Run(ctx context.Context) error {
 	go s.periodicEnsure(ctx)
 
@@ -102,10 +93,6 @@ func (s *Syncer) Run(ctx context.Context) error {
 	}
 }
 
-// runOnce dials the gRPC server, subscribes to the allowlist stream, and
-// processes messages until the stream ends or ctx is cancelled.
-// On any error the caller retries with exponential backoff; existing nftables
-// rules are left untouched (fail-open).
 func (s *Syncer) runOnce(ctx context.Context) error {
 	transportCreds := credentials.TransportCredentials(credentials.NewClientTLSFromCert(nil, ""))
 	requireTLS := true
@@ -144,10 +131,9 @@ func (s *Syncer) runOnce(ctx context.Context) error {
 
 	log.Printf("[syncer] connected; waiting for snapshots")
 
-	// On successful connect: if we have prior state, re-verify structure and
-	// re-sync with that last known snapshot. If this is the first-ever connect
-	// (no snapshot yet), defer all nftables sync work until the first snapshot
-	// arrives so we never apply an empty snapshot implicitly.
+	// If this is the first-ever connect (no snapshot yet), defer all nftables
+	// sync work until the first snapshot arrives so we never apply an empty
+	// snapshot implicitly.
 	s.lastMu.Lock()
 	last := s.lastIPs
 	s.lastMu.Unlock()
@@ -156,7 +142,6 @@ func (s *Syncer) runOnce(ctx context.Context) error {
 	if last != nil {
 		if err := s.nft.Ensure(last); err != nil {
 			log.Printf("[syncer] ensure on connect failed: %v", err)
-			// Non-fatal; continue receiving and retry ensure on next snapshot.
 		} else {
 			needsEnsure = false
 		}
@@ -209,13 +194,11 @@ func (s *Syncer) runOnce(ctx context.Context) error {
 		if needsEnsure {
 			if err := s.nft.Ensure(ips); err != nil {
 				log.Printf("[syncer] ensure failed: %v", err)
-				// Leave existing rules in place (fail-open) and keep the stream open.
 				continue
 			}
 			needsEnsure = false
 		} else if err := s.nft.ApplySnapshot(ips); err != nil {
 			log.Printf("[syncer] apply snapshot failed: %v", err)
-			// Leave existing rules in place (fail-open) and keep the stream open.
 			// Retry full ensure on next snapshot in case structure drifted.
 			needsEnsure = true
 			continue
@@ -227,8 +210,6 @@ func (s *Syncer) runOnce(ctx context.Context) error {
 	}
 }
 
-// periodicEnsure calls nft.Ensure with the last known snapshot on a fixed
-// interval. Skips if no snapshot has been received yet.
 func (s *Syncer) periodicEnsure(ctx context.Context) {
 	interval := time.Duration(s.cfg.EnsureIntervalSeconds) * time.Second
 	ticker := time.NewTicker(interval)
@@ -256,5 +237,4 @@ func (s *Syncer) periodicEnsure(ctx context.Context) {
 	}
 }
 
-// Compile-time check: bearerToken satisfies credentials.PerRPCCredentials.
 var _ credentials.PerRPCCredentials = bearerToken{}

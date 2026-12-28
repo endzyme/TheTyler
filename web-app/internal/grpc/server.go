@@ -34,10 +34,6 @@ type subscriber struct {
 	connectedAt time.Time
 }
 
-// ClientConn describes a single live sync-client connection, for admin display.
-// Connections have no stable identity beyond the source IP and the version the
-// client reported, so these are point-in-time facts about an open stream, not a
-// persistent client record.
 type ClientConn struct {
 	IP          string
 	Version     string
@@ -77,7 +73,6 @@ func (s *Server) Subscribe(req *tylerv1.SubscribeRequest, stream tylerv1.Allowli
 	ctx := stream.Context()
 	keyHash, _ := apiKeyHashFromContext(ctx)
 
-	// Build and send initial snapshot, scoped to this connection's API key.
 	ips, err := s.buildActiveIPs(ctx)
 	if err != nil {
 		log.Printf("grpc: subscribe: build snapshot failed: client=%s err=%v", clientIP(ctx), err)
@@ -94,7 +89,6 @@ func (s *Server) Subscribe(req *tylerv1.SubscribeRequest, stream tylerv1.Allowli
 		return err
 	}
 
-	// Register subscriber
 	ch := make(chan *tylerv1.AllowlistSnapshot, 4)
 	client := clientIP(ctx)
 	s.mu.Lock()
@@ -141,13 +135,8 @@ func (s *Server) Shutdown() {
 	})
 }
 
-// NotifyAll pushes a fresh snapshot to every connected subscriber. Use this
-// when the global user allowlist changes.
 func (s *Server) NotifyAll() { s.notify("") }
 
-// NotifyKeyHash pushes a fresh snapshot to only the subscribers connected with
-// the given API key hash. Use this when an operator changes one key's CIDRs, so
-// unrelated clients are not disturbed. A blank keyHash is a no-op.
 func (s *Server) NotifyKeyHash(keyHash string) {
 	if keyHash == "" {
 		return
@@ -155,9 +144,6 @@ func (s *Server) NotifyKeyHash(keyHash string) {
 	s.notify(keyHash)
 }
 
-// notify pushes a fresh snapshot to connected subscribers: all of them when
-// keyHash is empty, otherwise only those connected with that key.
-//
 // The global IP list is shared but each key's operator CIDRs differ, so one
 // snapshot is assembled per distinct key hash. That assembly happens *before*
 // the subscriber lock is taken — holding s.mu across per-key database queries
@@ -203,8 +189,7 @@ func (s *Server) notify(keyHash string) {
 			continue
 		}
 		// Absent when this key's lookup failed above, or when the subscriber
-		// connected after the hashes were sampled — the latter already received
-		// a fresh snapshot when it subscribed.
+		// connected after the hashes were sampled.
 		snap, ok := byKey[sub.keyHash]
 		if !ok {
 			continue
@@ -213,7 +198,6 @@ func (s *Server) notify(keyHash string) {
 		case sub.ch <- snap:
 			delivered++
 		default:
-			// Subscriber is slow; drop this update (they'll get the next one)
 			dropped++
 		}
 	}
@@ -221,9 +205,6 @@ func (s *Server) notify(keyHash string) {
 	log.Printf("grpc: notify: snapshot sent: ips=%d keys=%d delivered=%d dropped=%d", len(ips), len(byKey), delivered, dropped)
 }
 
-// subscribedKeyHashes returns the set of distinct key hashes currently
-// subscribed, optionally narrowed to a single hash. It holds the lock only long
-// enough to read the map.
 func (s *Server) subscribedKeyHashes(keyHash string) map[string]struct{} {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -238,8 +219,6 @@ func (s *Server) subscribedKeyHashes(keyHash string) map[string]struct{} {
 	return hashes
 }
 
-// ConnectedSubscriberCountsByKeyHash returns a snapshot of currently-connected
-// subscriber counts grouped by API key hash.
 func (s *Server) ConnectedSubscriberCountsByKeyHash() map[string]int {
 	counts := map[string]int{}
 
@@ -256,11 +235,6 @@ func (s *Server) ConnectedSubscriberCountsByKeyHash() map[string]int {
 	return counts
 }
 
-// ConnectedClientsByKeyHash returns the currently-connected sync clients grouped
-// by API key hash. Within each key the connections are ordered oldest-first
-// (by connect time, then source IP) so the admin display is stable across
-// renders. Each entry reflects one live stream — a client that reconnects
-// appears as a new entry.
 func (s *Server) ConnectedClientsByKeyHash() map[string][]ClientConn {
 	out := map[string][]ClientConn{}
 
@@ -289,8 +263,6 @@ func (s *Server) ConnectedClientsByKeyHash() map[string][]ClientConn {
 	return out
 }
 
-// DisconnectRevokedSubscribers disconnects currently-subscribed stream clients
-// whose API key has been revoked.
 func (s *Server) DisconnectRevokedSubscribers(ctx context.Context) {
 	activeHashes, err := s.db.ListActiveKeyHashes(ctx)
 	if err != nil {
@@ -324,8 +296,6 @@ func (s *Server) DisconnectRevokedSubscribers(ctx context.Context) {
 	}
 }
 
-// buildActiveIPs returns the global set of live user-authorized IPs shared by
-// every client.
 func (s *Server) buildActiveIPs(ctx context.Context) ([]string, error) {
 	ips, err := s.db.GetActiveIPs(ctx)
 	if err != nil {
@@ -337,10 +307,6 @@ func (s *Server) buildActiveIPs(ctx context.Context) ([]string, error) {
 	return ips, nil
 }
 
-// cidrsForKeyHash returns the operator CIDRs assigned to keyHash. A lookup
-// error is returned rather than swallowed: callers must not ship a snapshot
-// with an empty CIDR list on failure, because the client reads that as an
-// instruction to remove those networks from its firewall.
 func (s *Server) cidrsForKeyHash(ctx context.Context, keyHash string) ([]string, error) {
 	if keyHash == "" {
 		return nil, nil
@@ -348,8 +314,6 @@ func (s *Server) cidrsForKeyHash(ctx context.Context, keyHash string) ([]string,
 	return s.db.ListCIDRsForKeyHash(ctx, keyHash)
 }
 
-// snapshotFor assembles a snapshot message from a shared IP list and a key's
-// CIDRs, stamped with the current time.
 func (s *Server) snapshotFor(ips, cidrs []string) *tylerv1.AllowlistSnapshot {
 	return &tylerv1.AllowlistSnapshot{
 		Ips:         ips,
@@ -358,7 +322,6 @@ func (s *Server) snapshotFor(ips, cidrs []string) *tylerv1.AllowlistSnapshot {
 	}
 }
 
-// APIKeyInterceptor returns a gRPC stream interceptor that validates Bearer API keys.
 func (s *Server) APIKeyInterceptor() grpc.StreamServerInterceptor {
 	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
 		start := time.Now()
@@ -391,7 +354,6 @@ func (s *Server) APIKeyInterceptor() grpc.StreamServerInterceptor {
 	}
 }
 
-// APIKeyUnaryInterceptor returns a gRPC unary interceptor that validates Bearer API keys.
 func (s *Server) APIKeyUnaryInterceptor() grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		start := time.Now()

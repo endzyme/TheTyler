@@ -5,7 +5,6 @@ import (
 	"time"
 )
 
-// rateLimiter is an in-memory sliding-window rate limiter keyed by IP address.
 type rateLimiter struct {
 	mu      sync.Mutex
 	windows map[string][]time.Time
@@ -23,7 +22,6 @@ func newRateLimiter(limit int, window time.Duration) *rateLimiter {
 	return rl
 }
 
-// allow returns true if the key is within the rate limit, false if it should be rejected.
 func (rl *rateLimiter) allow(key string) bool {
 	now := time.Now()
 	cutoff := now.Add(-rl.window)
@@ -33,7 +31,6 @@ func (rl *rateLimiter) allow(key string) bool {
 
 	times := rl.windows[key]
 
-	// Remove timestamps outside the window.
 	valid := times[:0]
 	for _, t := range times {
 		if t.After(cutoff) {
@@ -50,7 +47,6 @@ func (rl *rateLimiter) allow(key string) bool {
 	return true
 }
 
-// cleanup periodically removes idle entries to prevent unbounded memory growth.
 func (rl *rateLimiter) cleanup() {
 	ticker := time.NewTicker(5 * time.Minute)
 	defer ticker.Stop()

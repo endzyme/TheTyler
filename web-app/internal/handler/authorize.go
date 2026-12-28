@@ -13,9 +13,8 @@ func (h *Handler) authorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Re-check authorization at the point of granting access. Sessions live for
-	// 30 days, so an email removed by an admin could otherwise keep adding IPs
-	// until its cookie expired.
+	// Sessions live for 30 days, so an email removed by an admin could otherwise
+	// keep adding IPs until its cookie expired.
 	authorized, err := h.db.IsEmailAuthorized(r.Context(), emailAddr)
 	if err != nil {
 		h.renderError(w, r, "Internal error.", http.StatusInternalServerError)
@@ -32,8 +31,6 @@ func (h *Handler) authorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Whether this IP was already known for this user determines whether we
-	// present the result as a fresh authorization or a re-authorization.
 	existing, err := h.db.GetIPRecord(r.Context(), emailAddr, ip)
 	if err != nil {
 		h.renderError(w, r, "Internal error.", http.StatusInternalServerError)

@@ -40,17 +40,14 @@ type Handler struct {
 	submitLimiter *rateLimiter
 }
 
-// New constructs a Handler. version is the web app's build version, surfaced on
-// the admin panel and used to flag sync clients running a different version.
 func New(cfg *config.Config, database *db.DB, mailer email.Mailer, grpcSrv *internalgrpc.Server, version string) (*Handler, error) {
 	h := &Handler{
-		cfg:       cfg,
-		db:        database,
-		mailer:    mailer,
-		grpcSrv:   grpcSrv,
-		version:   version,
-		tmplCache: make(map[string]*template.Template),
-		// Allow 5 /submit requests per IP per 5 minutes.
+		cfg:           cfg,
+		db:            database,
+		mailer:        mailer,
+		grpcSrv:       grpcSrv,
+		version:       version,
+		tmplCache:     make(map[string]*template.Template),
 		submitLimiter: newRateLimiter(5, 5*time.Minute),
 	}
 
@@ -135,8 +132,6 @@ func (h *Handler) logout(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
-// csrfToken returns a stateless CSRF token derived from the session cookie.
-// Returns an empty string when there is no active session.
 func (h *Handler) csrfToken(r *http.Request) string {
 	c, err := r.Cookie(session.CookieName)
 	if err != nil || c.Value == "" {
@@ -147,8 +142,6 @@ func (h *Handler) csrfToken(r *http.Request) string {
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
-// requireCSRF is a middleware that validates the csrf_token form field against
-// the session-derived CSRF token. It must be called after form parsing.
 func (h *Handler) requireCSRF(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if err := r.ParseForm(); err != nil {
@@ -165,7 +158,6 @@ func (h *Handler) requireCSRF(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// render executes the named page template, automatically injecting session state.
 func (h *Handler) render(w http.ResponseWriter, r *http.Request, page string, data map[string]any) {
 	if data == nil {
 		data = map[string]any{}
@@ -189,7 +181,6 @@ func (h *Handler) render(w http.ResponseWriter, r *http.Request, page string, da
 	}
 }
 
-// renderFragment executes a named partial template (for HTMX responses).
 func (h *Handler) renderFragment(w http.ResponseWriter, page, name string, data any) {
 	t, err := h.tmplFor(page)
 	if err != nil {

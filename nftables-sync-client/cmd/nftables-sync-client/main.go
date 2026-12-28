@@ -14,7 +14,7 @@ import (
 )
 
 // version is the release version, injected at build time via -ldflags
-// "-X main.version=...". Defaults to "dev" for local builds.
+// "-X main.version=...".
 var version = "dev"
 
 func main() {

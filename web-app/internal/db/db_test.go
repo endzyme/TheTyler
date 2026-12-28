@@ -17,8 +17,6 @@ func openTest(t *testing.T, ttlDays int) *DB {
 	return d
 }
 
-// Operator CIDRs are scoped per API key, deduped, hidden while the key is
-// disabled, and removed when the key is deleted.
 func TestAPIKeyCIDRs(t *testing.T) {
 	ctx := context.Background()
 	d := openTest(t, 90)
@@ -28,7 +26,6 @@ func TestAPIKeyCIDRs(t *testing.T) {
 		t.Fatalf("create key: %v", err)
 	}
 
-	// Add two CIDRs; re-adding one is a no-op (UNIQUE + INSERT OR IGNORE).
 	for _, c := range []string{"203.0.113.0/24", "10.0.0.0/8", "203.0.113.0/24"} {
 		if err := d.AddAPIKeyCIDR(ctx, id, c); err != nil {
 			t.Fatalf("add cidr %q: %v", c, err)
@@ -56,7 +53,6 @@ func TestAPIKeyCIDRs(t *testing.T) {
 		t.Fatalf("expected 2 CIDRs for active key hash, got %d", len(cidrs))
 	}
 
-	// A disabled key contributes no CIDRs to a snapshot.
 	if err := d.DisableAPIKey(ctx, id); err != nil {
 		t.Fatalf("disable: %v", err)
 	}
@@ -67,7 +63,6 @@ func TestAPIKeyCIDRs(t *testing.T) {
 		t.Fatalf("enable: %v", err)
 	}
 
-	// Remove one CIDR.
 	if err := d.RemoveAPIKeyCIDR(ctx, id, "10.0.0.0/8"); err != nil {
 		t.Fatalf("remove cidr: %v", err)
 	}
@@ -75,7 +70,6 @@ func TestAPIKeyCIDRs(t *testing.T) {
 		t.Fatalf("after remove got %v, want [203.0.113.0/24]", cidrs)
 	}
 
-	// Deleting a disabled key cascades to its CIDRs.
 	if err := d.DisableAPIKey(ctx, id); err != nil {
 		t.Fatalf("disable before delete: %v", err)
 	}
@@ -91,8 +85,6 @@ func TestAPIKeyCIDRs(t *testing.T) {
 	}
 }
 
-// A user authorizing the same IP repeatedly must not accumulate duplicate rows
-// (bug: refresh added a new record every time).
 func TestUpsertIPRecordDedupes(t *testing.T) {
 	ctx := context.Background()
 	d := openTest(t, 90)
@@ -115,8 +107,6 @@ func TestUpsertIPRecordDedupes(t *testing.T) {
 	}
 }
 
-// Removing one user's (email, ip) combination must not delete another user's
-// authorization of the same IP (bug: delete removed all rows for the IP).
 func TestRemoveIPRecordScopedToCombo(t *testing.T) {
 	ctx := context.Background()
 	d := openTest(t, 90)
@@ -140,7 +130,6 @@ func TestRemoveIPRecordScopedToCombo(t *testing.T) {
 		t.Fatalf("expected only b's record to remain, got %+v", recs)
 	}
 
-	// The IP is still shared/active via b, so the snapshot must still include it.
 	ips, err := d.GetActiveIPs(ctx)
 	if err != nil {
 		t.Fatalf("active: %v", err)
@@ -150,8 +139,6 @@ func TestRemoveIPRecordScopedToCombo(t *testing.T) {
 	}
 }
 
-// Expired records must report expired status, drop out of the active snapshot,
-// and be surfaced for one-time expiry notification.
 func TestExpiryStatusAndNotification(t *testing.T) {
 	ctx := context.Background()
 	// A zero-day TTL makes any freshly-authorized record already expired
@@ -193,7 +180,6 @@ func TestExpiryStatusAndNotification(t *testing.T) {
 		t.Fatalf("mark notified: %v", err)
 	}
 
-	// Once notified it should not be listed again...
 	emails, err = d.ListExpiredUnnotifiedEmails(ctx)
 	if err != nil {
 		t.Fatalf("list expired 2: %v", err)
@@ -202,8 +188,6 @@ func TestExpiryStatusAndNotification(t *testing.T) {
 		t.Fatalf("expected no unnotified emails after marking, got %v", emails)
 	}
 
-	// ...until the user refreshes, which clears the notification flag so a
-	// future lapse can notify again.
 	if err := d.UpsertIPRecord(ctx, "a@example.com", "203.0.113.5"); err != nil {
 		t.Fatalf("re-upsert: %v", err)
 	}
@@ -216,8 +200,6 @@ func TestExpiryStatusAndNotification(t *testing.T) {
 	}
 }
 
-// An email removed from the authorized list must not receive an expiry notice,
-// even though its expired records still linger in the DB.
 func TestExpiryNotificationSkipsUnauthorizedEmail(t *testing.T) {
 	ctx := context.Background()
 	d := openTest(t, 0) // fresh records are immediately expired
@@ -237,8 +219,6 @@ func TestExpiryNotificationSkipsUnauthorizedEmail(t *testing.T) {
 		t.Fatalf("expected authorized email to be notifiable, got %v", emails)
 	}
 
-	// Admin removes the user; their expired record still exists, but they must
-	// no longer be surfaced for notification.
 	if err := d.RemoveAuthorizedEmail(ctx, "a@example.com"); err != nil {
 		t.Fatalf("remove email: %v", err)
 	}
@@ -251,9 +231,6 @@ func TestExpiryNotificationSkipsUnauthorizedEmail(t *testing.T) {
 	}
 }
 
-// Removing an authorized email must revoke access immediately by deleting that
-// email's IP records, so they drop out of the active snapshot at once — but
-// must not disturb another user's records.
 func TestRemoveAuthorizedEmailPurgesIPs(t *testing.T) {
 	ctx := context.Background()
 	d := openTest(t, 90)
