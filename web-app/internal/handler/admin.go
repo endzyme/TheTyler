@@ -141,11 +141,12 @@ func (h *Handler) adminEmails(w http.ResponseWriter, r *http.Request) {
 			h.renderError(w, r, "Email address too long.", http.StatusBadRequest)
 			return
 		}
-		if _, err := mail.ParseAddress(emailAddr); err != nil {
+		parsed, err := mail.ParseAddress(emailAddr)
+		if err != nil {
 			h.renderError(w, r, "Invalid email address.", http.StatusBadRequest)
 			return
 		}
-		if err := h.db.AddAuthorizedEmail(ctx, emailAddr); err != nil {
+		if err := h.db.AddAuthorizedEmail(ctx, parsed.Address); err != nil {
 			log.Printf("admin: add email: %v", err)
 			h.renderError(w, r, "Internal error.", http.StatusInternalServerError)
 			return

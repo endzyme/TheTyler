@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -40,13 +41,6 @@ type APIKey struct {
 	CreatedAt    time.Time
 	DisabledAt   *time.Time
 	LastActionAt *time.Time
-}
-
-type APIKeyCIDR struct {
-	ID        int64
-	APIKeyID  int64
-	CIDR      string
-	CreatedAt time.Time
 }
 
 func Open(dsn string, ipTTLDays int) (*DB, error) {
@@ -612,19 +606,6 @@ func isUniqueConstraintErr(err error) bool {
 	if err == nil {
 		return false
 	}
-	return contains(err.Error(), "UNIQUE constraint failed") ||
-		contains(err.Error(), "unique constraint")
-}
-
-func contains(s, sub string) bool {
-	return len(s) >= len(sub) && (s == sub || len(s) > 0 && containsAt(s, sub))
-}
-
-func containsAt(s, sub string) bool {
-	for i := 0; i <= len(s)-len(sub); i++ {
-		if s[i:i+len(sub)] == sub {
-			return true
-		}
-	}
-	return false
+	return strings.Contains(err.Error(), "UNIQUE constraint failed") ||
+		strings.Contains(err.Error(), "unique constraint")
 }
