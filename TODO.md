@@ -17,17 +17,12 @@ Designed for but never run. The sync client requires TLS, and the web app serves
 - Check that long-lived streams survive the proxy's timeouts.
 - Document the working configuration in `docs/`, then remove the "not yet tested" notes from `README.md` and `DESIGN.md`.
 
-## Kubernetes NetworkPolicy Sync Client
+## Idea: Kubernetes Sync Client
 
-A client that watches the Tyler gRPC stream and reconciles a Kubernetes `NetworkPolicy` (or `CiliumNetworkPolicy`) so that only allowlisted IPs can reach protected workloads without running nftables on every node.
+Not planned. A client could apply the allowlist as a Kubernetes `NetworkPolicy` instead of nftables rules. Two things to settle first:
 
-- Move the stream and reconnect loop out of `nftables-sync-client/internal/syncer` into a module both clients can import.
-- On each snapshot, reconcile a `NetworkPolicy` in a target namespace:
-  - Build an `ipBlock` ingress rule from `ips` and `cidrs`.
-  - Use server-side apply to avoid last-write-wins conflicts.
-- Support `CiliumNetworkPolicy` as an alternative backend for clusters running Cilium.
-- Package as a small Go binary with a `Dockerfile` and a Helm chart (or plain Kustomize manifests).
-- Config via env vars, reusing `GRPC_SERVER` and `API_KEY`, plus `TARGET_NAMESPACE`, `TARGET_POLICY_NAME` and `KUBECONFIG` (optional, falls back to in-cluster config).
+- Kubernetes often replaces the visitor's IP with an internal one before the policy sees it. Filtering by visitor IP then does not work, so find out which network setups keep the original address.
+- The stream and reconnect loop is private to the nftables client (`nftables-sync-client/internal/syncer`). It would have to move into a module both clients can import.
 
 ## Installation Examples
 

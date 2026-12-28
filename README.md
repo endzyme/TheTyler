@@ -39,7 +39,7 @@ Sync Agent (on your protected server)
     │  · replaces the allowed IPs atomically
     │
     ▼
-Firewall / Network Policy
+Firewall (nftables)
 ```
 
 The tested setup runs the web app behind Caddy on your own server, with the agent on the same host; see the [Ubuntu install guide](docs/ubuntu-install.md). Agents **connect outbound** to the web app, so syncing needs no inbound port on the servers you're protecting.
@@ -51,7 +51,6 @@ The agent interface is intentionally simple: subscribe to a gRPC stream, receive
 | Agent | Status | Enforcement |
 |---|---|---|
 | `nftables-sync-client` | included | Linux kernel firewall via nftables named sets |
-| Kubernetes NetworkPolicy | planned, not started | `NetworkPolicy` / `CiliumNetworkPolicy` reconciliation |
 | Other firewalls | none yet; contributions welcome | iptables, pf, Windows Firewall, etc. |
 
 ## Distributed Sync Agents
@@ -78,8 +77,6 @@ Supported email providers (configured via `EMAIL_DRIVER` env var):
 - **ISP prefix rotation.** Some ISPs (notably several German providers) rotate the entire delegated prefix, often every 24 hours, so even the `/64` changes. Affected users re-authorize at that cadence — the same experience they already have with rotating IPv4 addresses. An operator whose ISP rotates within a stable `/56` can widen the static bypass via `ALWAYS_ALLOW_IPS`.
 - **IPv4 and IPv6 are authorized separately.** One visit authorizes only the address family the browser used. If the protected service is reached over the other family, or a device on the network uses it, that address must be authorized too. Serving the web app and the protected service over the same single family avoids this.
 - **NAT64 / CGNAT.** Many mobile carriers reach IPv4-only services through NAT64 or CGNAT translation pools, so a device may present different source addresses on subsequent requests. Allowlisting the address seen at authorization time provides no reliable protection there — a fundamental limitation of IP-based allowlisting, not specific to IPv6.
-
-**Kubernetes / Container Sync Agent** — A sync agent that reconciles Kubernetes `NetworkPolicy` or `CiliumNetworkPolicy` resources is a natural extension of this design but is not yet implemented. See the nftables sync client for reference on the gRPC subscription and reconnect pattern.
 
 **Single Instance Only** — The web app must run as a single instance. Multiple instances would maintain separate sets of connected agents, leading to inconsistent snapshot delivery. High availability is not a design goal.
 

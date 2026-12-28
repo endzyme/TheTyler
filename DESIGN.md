@@ -372,11 +372,9 @@ regardless of family — a general limitation of IP allowlisting, not an IPv6 on
 
 If a user authorizes their IP from a shared network (corporate, university, CGNAT), all users behind that NAT will gain access. This is a fundamental limitation of IP-based allowlisting.
 
-### Kubernetes / Container Environments
+### Containers
 
 The sync client directly manipulates the host's nftables rules, which requires running on a VM or bare metal host with `CAP_NET_ADMIN`. Running it inside a Docker container or Kubernetes pod is untested.
-
-**Adaptation path for Kubernetes:** The gRPC sync architecture is well-suited to adaptation as a Kubernetes controller. Instead of manipulating nftables, a controller could watch the `AllowlistSnapshot` stream and reconcile `NetworkPolicy` resources in the cluster to achieve equivalent access control. This is not implemented in the base release but is a natural extension of the design given the clean separation between the web app (source of truth) and the sync client (enforcement mechanism).
 
 ---
 
