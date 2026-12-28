@@ -289,7 +289,7 @@ Reviewed 2026-12-28. Each decision stands until its "revisit when" condition is 
 |----------|-----|--------------|
 | One user allowlist shared by every sync client | One list to manage. Anyone authorized can reach every protected server; only operator CIDRs are scoped to a key. | Services for different groups of people need protecting |
 | Only the web app knows when access expires | Sync clients stay small and need no TTL logic. The cost is described in [Expiry While Disconnected](#expiry-while-disconnected). | Long outages must not extend access |
-| Sync clients connect outbound to the web app | Protected servers need no open port for syncing and can sit on any network. | — |
+| Sync clients connect outbound to the web app | Protected servers need no open port for syncing, and by design can sit on other networks (untested). | — |
 | Every update carries the full allowlist | A missed message cannot leave a client out of step. Cost grows with users times clients. | The list reaches many thousands of addresses |
 | HTTP, gRPC and SQLite run in one process | One thing to deploy and back up, and notifying clients is an in-memory call. This is why only a single instance can run. | High availability is needed; storage and client notification must then change together |
 | Three Go modules in one repository, linked by `replace` | The sync client does not pull in web or SQLite dependencies, and contract changes land in one commit. The cost is that `go install` does not work. | Someone outside the repository needs the contract as a versioned module |
