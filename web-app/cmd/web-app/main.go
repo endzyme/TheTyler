@@ -59,7 +59,7 @@ func securityHeaders(cfg *config.Config, next http.Handler) http.Handler {
 
 const maintenanceInterval = time.Hour
 
-func runMaintenance(ctx context.Context, database *db.DB, mailer email.Mailer, cfg *config.Config) {
+func runMaintenance(ctx context.Context, database *db.DB, mailer email.Mailer, grpcSrv *internalgrpc.Server, cfg *config.Config) {
 	timer := time.NewTimer(time.Minute)
 	defer timer.Stop()
 
@@ -68,13 +68,17 @@ func runMaintenance(ctx context.Context, database *db.DB, mailer email.Mailer, c
 		case <-ctx.Done():
 			return
 		case <-timer.C:
-			runMaintenanceOnce(ctx, database, mailer, cfg)
+			runMaintenanceOnce(ctx, database, mailer, grpcSrv, cfg)
 			timer.Reset(maintenanceInterval)
 		}
 	}
 }
 
-func runMaintenanceOnce(ctx context.Context, database *db.DB, mailer email.Mailer, cfg *config.Config) {
+func runMaintenanceOnce(ctx context.Context, database *db.DB, mailer email.Mailer, grpcSrv *internalgrpc.Server, cfg *config.Config) {
+	// Must precede the emails: they say the IP has been removed, and a stalled
+	// mail server must not delay revocation.
+	grpcSrv.NotifyAll()
+
 	emails, err := database.ListExpiredUnnotifiedEmails(ctx)
 	if err != nil {
 		log.Printf("maintenance: list expired: %v", err)
@@ -196,7 +200,7 @@ func main() {
 		}
 	}()
 
-	go runMaintenance(ctx, database, mailer, cfg)
+	go runMaintenance(ctx, database, mailer, grpcSrv, cfg)
 
 	<-ctx.Done()
 	log.Println("shutting down...")

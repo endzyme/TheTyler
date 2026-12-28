@@ -301,6 +301,12 @@ func (h *Handler) adminKeys(w http.ResponseWriter, r *http.Request) {
 			h.renderError(w, r, "Invalid key ID.", http.StatusBadRequest)
 			return
 		}
+		hash, err := h.db.GetAPIKeyHash(ctx, id)
+		if err != nil {
+			log.Printf("admin: lookup key hash %d: %v", id, err)
+			h.renderError(w, r, "Internal error.", http.StatusInternalServerError)
+			return
+		}
 		if err := h.db.DisableAPIKey(ctx, id); err != nil {
 			log.Printf("admin: disable key %d: %v", id, err)
 			h.renderError(w, r, "Internal error.", http.StatusInternalServerError)
@@ -308,6 +314,9 @@ func (h *Handler) adminKeys(w http.ResponseWriter, r *http.Request) {
 		}
 
 		go func() {
+			// The client keeps its last rules once disconnected, so it must first
+			// receive a snapshot without this key's CIDRs.
+			h.grpcSrv.NotifyKeyHash(hash)
 			disconnectCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			h.grpcSrv.DisconnectRevokedSubscribers(disconnectCtx)
