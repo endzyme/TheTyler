@@ -39,6 +39,7 @@ type store interface {
 	ListAPIKeyCIDRsByKeyID(ctx context.Context) (map[int64][]string, error)
 	IsTokenUsed(ctx context.Context, tokenHash string) (bool, error)
 	MarkTokenUsed(ctx context.Context, tokenHash string) error
+	DeleteExpiredTokens(ctx context.Context, olderThan time.Duration) error
 }
 
 type Handler struct {

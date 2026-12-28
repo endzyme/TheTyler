@@ -58,30 +58,6 @@ func securityHeaders(cfg *config.Config, next http.Handler) http.Handler {
 	})
 }
 
-const tokenCleanupInterval = time.Hour
-
-func runTokenCleanup(ctx context.Context, database *db.DB, tokenExpiry time.Duration) {
-	ticker := time.NewTicker(tokenCleanupInterval)
-	defer ticker.Stop()
-
-	for {
-		deleteExpiredTokens(ctx, database, tokenExpiry)
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-		}
-	}
-}
-
-func deleteExpiredTokens(ctx context.Context, database *db.DB, tokenExpiry time.Duration) {
-	// A record must outlive its token, or the link could be used again. The 24h
-	// minimum covers links sent before an operator shortened TokenExpiry.
-	if err := database.DeleteExpiredTokens(ctx, max(24*time.Hour, tokenExpiry)); err != nil {
-		log.Printf("token cleanup: %v", err)
-	}
-}
-
 // version is the release version, injected at build time via -ldflags
 // "-X main.version=...".
 var version = "dev"
@@ -180,7 +156,7 @@ func main() {
 	}()
 
 	go accessSvc.RunExpiry(ctx, mailer, cfg.BaseURL)
-	go runTokenCleanup(ctx, database, cfg.TokenExpiry)
+	go h.RunTokenCleanup(ctx)
 
 	<-ctx.Done()
 	log.Println("shutting down...")
