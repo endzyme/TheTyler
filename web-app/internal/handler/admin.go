@@ -2,17 +2,15 @@ package handler
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/base64"
+	"errors"
 	"log"
 	"net"
 	"net/http"
 	"net/mail"
-	"net/netip"
 	"strconv"
 	"strings"
 
-	"github.com/endzyme/the-tyler/web-app/internal/apikey"
+	"github.com/endzyme/the-tyler/web-app/internal/access"
 )
 
 func isIPOrCIDR(s string) bool {
@@ -23,96 +21,64 @@ func isIPOrCIDR(s string) bool {
 	return err == nil
 }
 
-// Storing the canonical form keeps the UNIQUE(api_key_id, cidr) constraint
-// meaningful and lets remove match add.
-//
-// net/netip is used rather than net.ParseIP/ParseCIDR because the latter pair
-// mis-handles IPv4-mapped IPv6 input: net.ParseIP("::ffff:8.8.8.8").To4() is
-// non-nil, so a "/32" suffix would then be applied to a 128-bit address and
-// yield "::/32" — a vastly wider grant than the single host requested. Worse,
-// "::ffff:0:0/96" renders as "0.0.0.0/0", slipping past the default-route
-// check below. Unmapping first, and rejecting 4-in-6 prefixes outright,
-// removes that ambiguity: an IPv4 grant must be written as IPv4.
-func canonicalizeCIDR(s string) (string, bool) {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return "", false
-	}
-
-	if addr, err := netip.ParseAddr(s); err == nil {
-		addr = addr.Unmap()
-		if addr.Zone() != "" {
-			return "", false // link-local zones are not routable grants
-		}
-		return netip.PrefixFrom(addr, addr.BitLen()).String(), true
-	}
-
-	p, err := netip.ParsePrefix(s)
-	if err != nil {
-		return "", false
-	}
-	if p.Addr().Is4In6() || p.Addr().Zone() != "" {
-		return "", false
-	}
-	// Reject the default route (0.0.0.0/0 or ::/0): assigning it would turn a
-	// key's client into allow-all and silently defeat the allowlist for that
-	// host.
-	if p.Bits() == 0 {
-		return "", false
-	}
-	return p.Masked().String(), true
-}
-
 func (h *Handler) admin(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
-	emails, err := h.db.ListAuthorizedEmails(ctx)
+	emails, err := h.store.ListAuthorizedEmails(ctx)
 	if err != nil {
 		h.renderError(w, r, "Internal error.", http.StatusInternalServerError)
 		return
 	}
-	ips, err := h.db.ListIPRecords(ctx)
+	ips, err := h.store.ListIPRecords(ctx)
 	if err != nil {
 		h.renderError(w, r, "Internal error.", http.StatusInternalServerError)
 		return
 	}
-	keys, err := h.db.ListAPIKeys(ctx)
+	keys, err := h.store.ListAPIKeys(ctx)
 	if err != nil {
 		h.renderError(w, r, "Internal error.", http.StatusInternalServerError)
 		return
 	}
-	keyCIDRs, err := h.db.ListAPIKeyCIDRsByKeyID(ctx)
+	keyCIDRs, err := h.store.ListAPIKeyCIDRsByKeyID(ctx)
 	if err != nil {
 		h.renderError(w, r, "Internal error.", http.StatusInternalServerError)
 		return
 	}
-	keyConnections := h.grpcSrv.ConnectedSubscriberCountsByKeyHash()
-	keyClients := h.grpcSrv.ConnectedClientsByKeyHash()
+	keyClients := h.access.ConnectedClients()
 
 	h.render(w, r, "admin.html", map[string]any{
 		"Emails":         emails,
 		"IPs":            ips,
 		"Keys":           keys,
-		"KeyConnections": keyConnections,
+		"KeyConnections": connectionCounts(keyClients),
 		"KeyClients":     keyClients,
 		"KeyCIDRs":       keyCIDRs,
 		"AppVersion":     h.version,
 	})
 }
 
+func connectionCounts(clients map[string][]access.ClientConn) map[string]int {
+	counts := make(map[string]int, len(clients))
+	for keyHash, conns := range clients {
+		counts[keyHash] = len(conns)
+	}
+	return counts
+}
+
 func (h *Handler) keysPartialData(ctx context.Context, r *http.Request) (map[string]any, error) {
-	keys, err := h.db.ListAPIKeys(ctx)
+	keys, err := h.store.ListAPIKeys(ctx)
 	if err != nil {
 		return nil, err
 	}
-	keyCIDRs, err := h.db.ListAPIKeyCIDRsByKeyID(ctx)
+	keyCIDRs, err := h.store.ListAPIKeyCIDRsByKeyID(ctx)
 	if err != nil {
 		return nil, err
 	}
+	keyClients := h.access.ConnectedClients()
 	return map[string]any{
 		"Keys":           keys,
-		"KeyConnections": h.grpcSrv.ConnectedSubscriberCountsByKeyHash(),
-		"KeyClients":     h.grpcSrv.ConnectedClientsByKeyHash(),
+		"KeyConnections": connectionCounts(keyClients),
+		"KeyClients":     keyClients,
 		"KeyCIDRs":       keyCIDRs,
 		"CSRFToken":      h.csrfToken(r),
 		"AppVersion":     h.version,
@@ -145,7 +111,7 @@ func (h *Handler) adminEmails(w http.ResponseWriter, r *http.Request) {
 			h.renderError(w, r, "Invalid email address.", http.StatusBadRequest)
 			return
 		}
-		if err := h.db.AddAuthorizedEmail(ctx, parsed.Address); err != nil {
+		if err := h.access.AddEmail(ctx, parsed.Address); err != nil {
 			log.Printf("admin: add email: %v", err)
 			h.renderError(w, r, "Internal error.", http.StatusInternalServerError)
 			return
@@ -155,21 +121,18 @@ func (h *Handler) adminEmails(w http.ResponseWriter, r *http.Request) {
 			h.renderError(w, r, "Email required.", http.StatusBadRequest)
 			return
 		}
-		if err := h.db.RemoveAuthorizedEmail(ctx, emailAddr); err != nil {
+		if err := h.access.RemoveEmail(ctx, emailAddr); err != nil {
 			log.Printf("admin: remove email: %v", err)
 			h.renderError(w, r, "Internal error.", http.StatusInternalServerError)
 			return
 		}
-		// Removal also deletes the email's IP records, so refresh the allowlist
-		// to revoke firewall access immediately instead of at TTL.
-		go h.grpcSrv.NotifyAll()
 	default:
 		h.renderError(w, r, "Unknown action.", http.StatusBadRequest)
 		return
 	}
 
 	if r.Header.Get("HX-Request") == "true" {
-		emails, err := h.db.ListAuthorizedEmails(ctx)
+		emails, err := h.store.ListAuthorizedEmails(ctx)
 		if err != nil {
 			h.renderError(w, r, "Internal error.", http.StatusInternalServerError)
 			return
@@ -205,19 +168,18 @@ func (h *Handler) adminIPs(w http.ResponseWriter, r *http.Request) {
 			h.renderError(w, r, "Invalid IP address.", http.StatusBadRequest)
 			return
 		}
-		if err := h.db.RemoveIPRecord(ctx, emailAddr, ipAddr); err != nil {
+		if err := h.access.RemoveIP(ctx, emailAddr, ipAddr); err != nil {
 			log.Printf("admin: remove ip %q for %q: %v", ipAddr, emailAddr, err)
 			h.renderError(w, r, "Internal error.", http.StatusInternalServerError)
 			return
 		}
-		go h.grpcSrv.NotifyAll()
 	default:
 		h.renderError(w, r, "Unknown action.", http.StatusBadRequest)
 		return
 	}
 
 	if r.Header.Get("HX-Request") == "true" {
-		ips, err := h.db.ListIPRecords(ctx)
+		ips, err := h.store.ListIPRecords(ctx)
 		if err != nil {
 			h.renderError(w, r, "Internal error.", http.StatusInternalServerError)
 			return
@@ -249,22 +211,7 @@ func (h *Handler) adminKeys(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		rawKey := make([]byte, 32)
-		if _, err := rand.Read(rawKey); err != nil {
-			log.Printf("admin: generate key bytes: %v", err)
-			h.renderError(w, r, "Internal error.", http.StatusInternalServerError)
-			return
-		}
-		key := base64.URLEncoding.EncodeToString(rawKey)
-
-		hash, err := apikey.Hash(h.cfg.APIKeySalt, key)
-		if err != nil {
-			log.Printf("admin: hash key: %v", err)
-			h.renderError(w, r, "Internal error.", http.StatusInternalServerError)
-			return
-		}
-
-		id, err := h.db.CreateAPIKey(ctx, name, hash)
+		id, key, err := h.access.CreateKey(ctx, name)
 		if err != nil {
 			log.Printf("admin: create key: %v", err)
 			h.renderError(w, r, "Internal error.", http.StatusInternalServerError)
@@ -286,8 +233,8 @@ func (h *Handler) adminKeys(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		emails, _ := h.db.ListAuthorizedEmails(ctx)
-		ips, _ := h.db.ListIPRecords(ctx)
+		emails, _ := h.store.ListAuthorizedEmails(ctx)
+		ips, _ := h.store.ListIPRecords(ctx)
 		data["Emails"] = emails
 		data["IPs"] = ips
 		h.render(w, r, "admin.html", data)
@@ -299,19 +246,11 @@ func (h *Handler) adminKeys(w http.ResponseWriter, r *http.Request) {
 			h.renderError(w, r, "Invalid key ID.", http.StatusBadRequest)
 			return
 		}
-		hash, err := h.db.GetAPIKeyHash(ctx, id)
-		if err != nil {
-			log.Printf("admin: lookup key hash %d: %v", id, err)
-			h.renderError(w, r, "Internal error.", http.StatusInternalServerError)
-			return
-		}
-		if err := h.db.DisableAPIKey(ctx, id); err != nil {
+		if err := h.access.DisableKey(ctx, id); err != nil {
 			log.Printf("admin: disable key %d: %v", id, err)
 			h.renderError(w, r, "Internal error.", http.StatusInternalServerError)
 			return
 		}
-
-		h.grpcSrv.NotifyKeyHash(hash)
 
 		h.renderKeysPartialOrRedirect(w, r, ctx)
 
@@ -322,7 +261,7 @@ func (h *Handler) adminKeys(w http.ResponseWriter, r *http.Request) {
 			h.renderError(w, r, "Invalid key ID.", http.StatusBadRequest)
 			return
 		}
-		if err := h.db.EnableAPIKey(ctx, id); err != nil {
+		if err := h.access.EnableKey(ctx, id); err != nil {
 			log.Printf("admin: enable key %d: %v", id, err)
 			h.renderError(w, r, "Internal error.", http.StatusInternalServerError)
 			return
@@ -337,7 +276,7 @@ func (h *Handler) adminKeys(w http.ResponseWriter, r *http.Request) {
 			h.renderError(w, r, "Invalid key ID.", http.StatusBadRequest)
 			return
 		}
-		if err := h.db.DeleteDisabledAPIKey(ctx, id); err != nil {
+		if err := h.access.DeleteDisabledKey(ctx, id); err != nil {
 			log.Printf("admin: delete key %d: %v", id, err)
 			h.renderError(w, r, "Internal error.", http.StatusInternalServerError)
 			return
@@ -376,44 +315,30 @@ func (h *Handler) adminKeyCIDRs(w http.ResponseWriter, r *http.Request) {
 		h.renderError(w, r, "Invalid key ID.", http.StatusBadRequest)
 		return
 	}
-	cidr, ok := canonicalizeCIDR(r.FormValue("cidr"))
-	if !ok {
-		h.renderError(w, r, "Invalid IP address or CIDR.", http.StatusBadRequest)
-		return
-	}
-
+	cidr := r.FormValue("cidr")
 	ctx := r.Context()
-
-	hash, err := h.db.GetAPIKeyHash(ctx, id)
-	if err != nil {
-		log.Printf("admin: lookup key hash %d: %v", id, err)
-		h.renderError(w, r, "Internal error.", http.StatusInternalServerError)
-		return
-	}
-	if hash == "" {
-		h.renderError(w, r, "Unknown API key.", http.StatusBadRequest)
-		return
-	}
 
 	switch action {
 	case "add":
-		if err := h.db.AddAPIKeyCIDR(ctx, id, cidr); err != nil {
-			log.Printf("admin: add cidr %q to key %d: %v", cidr, id, err)
-			h.renderError(w, r, "Internal error.", http.StatusInternalServerError)
-			return
-		}
+		err = h.access.AddKeyNetwork(ctx, id, cidr)
 	case "remove":
-		if err := h.db.RemoveAPIKeyCIDR(ctx, id, cidr); err != nil {
-			log.Printf("admin: remove cidr %q from key %d: %v", cidr, id, err)
-			h.renderError(w, r, "Internal error.", http.StatusInternalServerError)
-			return
-		}
+		err = h.access.RemoveKeyNetwork(ctx, id, cidr)
 	default:
 		h.renderError(w, r, "Unknown action.", http.StatusBadRequest)
 		return
 	}
-
-	go h.grpcSrv.NotifyKeyHash(hash)
+	switch {
+	case errors.Is(err, access.ErrInvalidNetwork):
+		h.renderError(w, r, "Invalid IP address or CIDR.", http.StatusBadRequest)
+		return
+	case errors.Is(err, access.ErrUnknownKey):
+		h.renderError(w, r, "Unknown API key.", http.StatusBadRequest)
+		return
+	case err != nil:
+		log.Printf("admin: %s cidr %q on key %d: %v", action, cidr, id, err)
+		h.renderError(w, r, "Internal error.", http.StatusInternalServerError)
+		return
+	}
 
 	h.renderKeysPartialOrRedirect(w, r, ctx)
 }

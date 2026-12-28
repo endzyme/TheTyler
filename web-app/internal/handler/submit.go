@@ -7,23 +7,15 @@ import (
 	"net"
 	"net/http"
 	"net/mail"
-	"net/netip"
 	"strings"
 	"time"
 
+	"github.com/endzyme/the-tyler/web-app/internal/access"
 	"github.com/endzyme/the-tyler/web-app/internal/token"
 )
 
 // maxEmailLen is the maximum length of an email address per RFC 5321.
 const maxEmailLen = 254
-
-// ipv6PrefixBits is the prefix length authorized for an IPv6 client. An
-// individual /128 address is not stable — privacy extensions (RFC 8981) rotate
-// the host bits on both home and mobile networks, and on cellular the whole
-// /64 is a single device's allocation. Authorizing the /64 is the stable unit
-// that identifies "this LAN" (or "this device's cellular network"), mirroring
-// how a single public IPv4 covers an entire NAT'd household.
-const ipv6PrefixBits = 64
 
 func (h *Handler) submit(w http.ResponseWriter, r *http.Request) {
 	// Always respond the same way to prevent email enumeration and leak rate limit status.
@@ -47,7 +39,7 @@ func (h *Handler) submit(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
-	authorized, err := h.db.IsEmailAuthorized(ctx, emailAddr)
+	authorized, err := h.access.IsEmailAuthorized(ctx, emailAddr)
 	if err != nil {
 		log.Printf("submit: IsEmailAuthorized: %v", err)
 		return
@@ -82,7 +74,7 @@ func extractIP(r *http.Request, trustProxy bool) string {
 		xff := r.Header.Get("X-Forwarded-For")
 		if xff != "" {
 			parts := strings.SplitN(xff, ",", 2)
-			if key := normalizeClientIP(strings.TrimSpace(parts[0])); key != "" {
+			if key := access.NormalizeIP(strings.TrimSpace(parts[0])); key != "" {
 				return key
 			}
 		}
@@ -90,23 +82,7 @@ func extractIP(r *http.Request, trustProxy bool) string {
 
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
-		return normalizeClientIP(r.RemoteAddr)
+		return access.NormalizeIP(r.RemoteAddr)
 	}
-	return normalizeClientIP(host)
-}
-
-func normalizeClientIP(raw string) string {
-	addr, err := netip.ParseAddr(raw)
-	if err != nil {
-		return ""
-	}
-	addr = addr.Unmap()
-	if addr.Is4() {
-		return addr.String()
-	}
-	prefix, err := addr.WithZone("").Prefix(ipv6PrefixBits)
-	if err != nil {
-		return ""
-	}
-	return prefix.String()
+	return access.NormalizeIP(host)
 }

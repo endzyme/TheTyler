@@ -1,11 +1,14 @@
 package handler
 
 import (
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"slices"
+	"time"
 
 	"github.com/endzyme/the-tyler/web-app/internal/db"
 	"github.com/endzyme/the-tyler/web-app/internal/session"
@@ -30,7 +33,7 @@ func (h *Handler) verify(w http.ResponseWriter, r *http.Request) {
 	}
 
 	hash := tokenHash(raw)
-	used, err := h.db.IsTokenUsed(r.Context(), hash)
+	used, err := h.store.IsTokenUsed(r.Context(), hash)
 	if err != nil {
 		h.renderError(w, r, "Internal error.", http.StatusInternalServerError)
 		return
@@ -45,7 +48,7 @@ func (h *Handler) verify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.db.MarkTokenUsed(r.Context(), hash); err != nil {
+	if err := h.store.MarkTokenUsed(r.Context(), hash); err != nil {
 		if errors.Is(err, db.ErrTokenAlreadyUsed) {
 			if _, _, err := session.Get(r, h.cfg.MagicLinkSecret); err == nil {
 				http.Redirect(w, r, "/", http.StatusSeeOther)
@@ -66,4 +69,30 @@ func (h *Handler) verify(w http.ResponseWriter, r *http.Request) {
 func tokenHash(raw string) string {
 	sum := sha256.Sum256([]byte(raw))
 	return fmt.Sprintf("%x", sum)
+}
+
+const tokenCleanupInterval = time.Hour
+
+// RunTokenCleanup deletes records of used links that have since expired, every
+// hour until ctx is done.
+func (h *Handler) RunTokenCleanup(ctx context.Context) {
+	ticker := time.NewTicker(tokenCleanupInterval)
+	defer ticker.Stop()
+
+	for {
+		h.deleteExpiredTokens(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (h *Handler) deleteExpiredTokens(ctx context.Context) {
+	// A record must outlive its token, or the link could be used again. The 24h
+	// minimum covers links sent before an operator shortened TokenExpiry.
+	if err := h.store.DeleteExpiredTokens(ctx, max(24*time.Hour, h.cfg.TokenExpiry)); err != nil {
+		log.Printf("token cleanup: %v", err)
+	}
 }

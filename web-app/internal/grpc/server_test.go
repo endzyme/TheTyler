@@ -15,6 +15,7 @@ import (
 	"google.golang.org/grpc/metadata"
 
 	tylerv1 "github.com/endzyme/the-tyler/proto/gen/tyler/v1"
+	"github.com/endzyme/the-tyler/web-app/internal/access"
 	"github.com/endzyme/the-tyler/web-app/internal/db"
 	internalgrpc "github.com/endzyme/the-tyler/web-app/internal/grpc"
 	"github.com/endzyme/the-tyler/web-app/internal/grpctest"
@@ -23,6 +24,8 @@ import (
 const (
 	testTimeout = 5 * time.Second
 	cidr        = "203.0.113.0/24"
+	user        = "a@example.com"
+	userIP      = "198.51.100.1"
 )
 
 // heldStream blocks every send until the test releases it, which stands in for
@@ -54,10 +57,9 @@ func (s *heldStream) SendMsg(m any) error {
 type fixture struct {
 	t      *testing.T
 	path   string
-	db     *db.DB
+	access *access.Service
 	srv    *internalgrpc.Server
 	keyID  int64
-	hash   string
 	stream *heldStream
 	done   chan error
 }
@@ -70,11 +72,11 @@ func newFixture(t *testing.T) *fixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { database.Close() })
-	f := &fixture{t: t, path: path, db: database, srv: internalgrpc.NewServer(database, "salt")}
+	accessSvc := access.New(database, "salt")
+	f := &fixture{t: t, path: path, access: accessSvc, srv: internalgrpc.NewServer(accessSvc)}
 	f.keyID = grpctest.CreateKey(t, database, "key")
-	f.must(database.AddAPIKeyCIDR(t.Context(), f.keyID, cidr))
-	f.hash, err = database.GetAPIKeyHash(t.Context(), f.keyID)
-	f.must(err)
+	f.must(accessSvc.AddKeyNetwork(t.Context(), f.keyID, cidr))
+	f.must(accessSvc.AddEmail(t.Context(), user))
 	return f
 }
 
@@ -126,10 +128,15 @@ func (f *fixture) next() *tylerv1.AllowlistSnapshot {
 
 func (f *fixture) release() { f.stream.release <- struct{}{} }
 
+func (f *fixture) authorizeIP() {
+	f.t.Helper()
+	_, err := f.access.AuthorizeIP(context.Background(), user, userIP)
+	f.must(err)
+}
+
 func (f *fixture) disableKey() {
 	f.t.Helper()
-	f.must(f.db.DisableAPIKey(context.Background(), f.keyID))
-	f.srv.NotifyKeyHash(f.hash)
+	f.must(f.access.DisableKey(context.Background(), f.keyID))
 }
 
 func (f *fixture) wantFinalSnapshotThenClose() {
@@ -146,7 +153,7 @@ func (f *fixture) wantFinalSnapshotThenClose() {
 	case <-time.After(testTimeout):
 		f.t.Fatal("stream still open after its key was disabled")
 	}
-	if got := f.srv.ConnectedClientsByKeyHash(); len(got) != 0 {
+	if got := f.access.ConnectedClients(); len(got) != 0 {
 		f.t.Fatalf("subscriber still registered: %v", got)
 	}
 }
@@ -155,26 +162,24 @@ func TestChangeDuringConnectionIsDelivered(t *testing.T) {
 	f := newFixture(t)
 	f.connect(func() {})
 	f.next()
-	f.must(f.db.UpsertIPRecord(t.Context(), "a@example.com", "198.51.100.1"))
-	f.srv.NotifyAll()
+	f.authorizeIP()
 	f.release()
 
-	if got := f.next().GetIps(); !slices.Equal(got, []string{"198.51.100.1"}) {
+	if got := f.next().GetIps(); !slices.Equal(got, []string{userIP}) {
 		t.Fatalf("IPs = %v, want the address added during connection", got)
 	}
 }
 
 func TestStalledClientEndsUpWithLatestState(t *testing.T) {
 	f := newFixture(t)
-	f.must(f.db.UpsertIPRecord(t.Context(), "a@example.com", "198.51.100.1"))
+	f.authorizeIP()
 	f.connect(func() {})
 	f.next()
 
 	for range 10 {
-		f.srv.NotifyAll()
+		f.authorizeIP()
 	}
-	f.must(f.db.RemoveIPRecord(t.Context(), "a@example.com", "198.51.100.1"))
-	f.srv.NotifyAll()
+	f.must(f.access.RemoveIP(t.Context(), user, userIP))
 
 	for {
 		f.release()
@@ -190,7 +195,7 @@ func TestDisableKeyWithPendingSignalSendsFinalSnapshot(t *testing.T) {
 	f.next()
 
 	for range 10 {
-		f.srv.NotifyAll()
+		f.authorizeIP()
 	}
 	f.disableKey()
 	f.release()
@@ -202,10 +207,9 @@ func TestKeyDisabledDuringConnection(t *testing.T) {
 	t.Run("before registration", func(t *testing.T) {
 		f := newFixture(t)
 		f.connect(func() {
-			if err := f.db.DisableAPIKey(context.Background(), f.keyID); err != nil {
+			if err := f.access.DisableKey(context.Background(), f.keyID); err != nil {
 				t.Error(err)
 			}
-			f.srv.NotifyKeyHash(f.hash)
 		})
 		f.wantFinalSnapshotThenClose()
 	})

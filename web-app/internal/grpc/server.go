@@ -2,10 +2,9 @@ package grpc
 
 import (
 	"context"
+	"errors"
 	"log"
 	"net"
-	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -18,34 +17,14 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	tylerv1 "github.com/endzyme/the-tyler/proto/gen/tyler/v1"
-	"github.com/endzyme/the-tyler/web-app/internal/apikey"
-	"github.com/endzyme/the-tyler/web-app/internal/db"
+	"github.com/endzyme/the-tyler/web-app/internal/access"
 )
 
 type contextKey string
 
 const apiKeyHashContextKey contextKey = "grpc_api_key_hash"
 
-const (
-	snapshotBuildTimeout = 5 * time.Second
-	snapshotRetryDelay   = time.Second
-)
-
-type subscriber struct {
-	// Holds at most one pending signal. The snapshot is read from the database
-	// after the signal is taken, so one signal covers any number of changes.
-	changed     chan struct{}
-	keyHash     string
-	client      string
-	version     string
-	connectedAt time.Time
-}
-
-type ClientConn struct {
-	IP          string
-	Version     string
-	ConnectedAt time.Time
-}
+const snapshotRetryDelay = time.Second
 
 type wrappedServerStream struct {
 	grpc.ServerStream
@@ -58,21 +37,15 @@ func (w *wrappedServerStream) Context() context.Context {
 
 type Server struct {
 	tylerv1.UnimplementedAllowlistServiceServer
-	db           *db.DB
-	apiKeySalt   string
-	mu           sync.RWMutex
-	subscribers  map[uint64]*subscriber
-	nextID       uint64
+	access       *access.Service
 	shutdownCh   chan struct{}
 	shutdownOnce sync.Once
 }
 
-func NewServer(database *db.DB, apiKeySalt string) *Server {
+func NewServer(accessSvc *access.Service) *Server {
 	return &Server{
-		db:          database,
-		apiKeySalt:  apiKeySalt,
-		subscribers: make(map[uint64]*subscriber),
-		shutdownCh:  make(chan struct{}),
+		access:     accessSvc,
+		shutdownCh: make(chan struct{}),
 	}
 }
 
@@ -80,45 +53,33 @@ func (s *Server) Subscribe(req *tylerv1.SubscribeRequest, stream tylerv1.Allowli
 	ctx := stream.Context()
 	keyHash, _ := apiKeyHashFromContext(ctx)
 
-	client := clientIP(ctx)
-	sub := &subscriber{
-		changed:     make(chan struct{}, 1),
-		keyHash:     keyHash,
-		client:      client,
-		version:     req.GetClientVersion(),
-		connectedAt: time.Now().UTC(),
-	}
-
-	// Must precede the first snapshot, or a change made in between is missed.
-	s.mu.Lock()
-	id := s.nextID
-	s.nextID++
-	s.subscribers[id] = sub
-	s.mu.Unlock()
-	log.Printf("grpc: subscriber registered: id=%d method=%s client=%s", id, "/tyler.v1.AllowlistService/Subscribe", client)
-
+	ip := clientIP(ctx)
+	client := s.access.Connect(keyHash, ip, req.GetClientVersion())
+	log.Printf("grpc: subscriber registered: id=%d method=%s client=%s", client.ID, "/tyler.v1.AllowlistService/Subscribe", ip)
 	defer func() {
-		s.mu.Lock()
-		delete(s.subscribers, id)
-		s.mu.Unlock()
-		log.Printf("grpc: subscriber removed: id=%d client=%s", id, client)
+		client.Disconnect()
+		log.Printf("grpc: subscriber removed: id=%d client=%s", client.ID, ip)
 	}()
 
 	for {
 		var retry <-chan time.Time
-		snap, keyActive, err := s.buildSnapshot(ctx, keyHash)
+		snap, err := client.Snapshot(ctx)
 		if err != nil {
 			// Retry on the open stream: a client whose key was just disabled
 			// could not reconnect to learn that its CIDRs are gone.
-			log.Printf("grpc: subscribe: build snapshot failed, will retry: client=%s err=%v", client, err)
+			log.Printf("grpc: subscribe: build snapshot failed, will retry: client=%s err=%v", ip, err)
 			retry = time.After(snapshotRetryDelay)
 		} else {
-			if err := stream.Send(snap); err != nil {
-				log.Printf("grpc: subscribe: stream send failed: client=%s err=%v", client, err)
+			if err := stream.Send(&tylerv1.AllowlistSnapshot{
+				Ips:         snap.IPs,
+				Cidrs:       snap.CIDRs,
+				GeneratedAt: timestamppb.New(time.Now().UTC()),
+			}); err != nil {
+				log.Printf("grpc: subscribe: stream send failed: client=%s err=%v", ip, err)
 				return err
 			}
-			if !keyActive {
-				log.Printf("grpc: closing stream with revoked key: id=%d client=%s", id, client)
+			if !snap.KeyActive {
+				log.Printf("grpc: closing stream with revoked key: id=%d client=%s", client.ID, ip)
 				return nil
 			}
 		}
@@ -128,7 +89,7 @@ func (s *Server) Subscribe(req *tylerv1.SubscribeRequest, stream tylerv1.Allowli
 			return nil
 		case <-s.shutdownCh:
 			return nil
-		case <-sub.changed:
+		case <-client.Changed():
 		case <-retry:
 		}
 	}
@@ -138,106 +99,6 @@ func (s *Server) Shutdown() {
 	s.shutdownOnce.Do(func() {
 		close(s.shutdownCh)
 	})
-}
-
-// NotifyAll makes every stream send a fresh snapshot. It never blocks. Call it
-// after the change is committed.
-func (s *Server) NotifyAll() { s.notify("") }
-
-// NotifyKeyHash is NotifyAll for one key's streams. If the key is no longer
-// active, each stream closes after sending a last snapshot without its CIDRs.
-func (s *Server) NotifyKeyHash(keyHash string) {
-	if keyHash == "" {
-		return
-	}
-	s.notify(keyHash)
-}
-
-func (s *Server) notify(keyHash string) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	for _, sub := range s.subscribers {
-		if keyHash != "" && sub.keyHash != keyHash {
-			continue
-		}
-		select {
-		case sub.changed <- struct{}{}:
-		default:
-		}
-	}
-}
-
-func (s *Server) ConnectedSubscriberCountsByKeyHash() map[string]int {
-	counts := map[string]int{}
-
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	for _, sub := range s.subscribers {
-		if sub == nil || sub.keyHash == "" {
-			continue
-		}
-		counts[sub.keyHash]++
-	}
-
-	return counts
-}
-
-func (s *Server) ConnectedClientsByKeyHash() map[string][]ClientConn {
-	out := map[string][]ClientConn{}
-
-	s.mu.RLock()
-	for _, sub := range s.subscribers {
-		if sub == nil || sub.keyHash == "" {
-			continue
-		}
-		out[sub.keyHash] = append(out[sub.keyHash], ClientConn{
-			IP:          sub.client,
-			Version:     sub.version,
-			ConnectedAt: sub.connectedAt,
-		})
-	}
-	s.mu.RUnlock()
-
-	for _, conns := range out {
-		sort.Slice(conns, func(i, j int) bool {
-			if !conns[i].ConnectedAt.Equal(conns[j].ConnectedAt) {
-				return conns[i].ConnectedAt.Before(conns[j].ConnectedAt)
-			}
-			return conns[i].IP < conns[j].IP
-		})
-	}
-
-	return out
-}
-
-// An empty list tells the client to remove those networks from its firewall, so
-// any query error must fail the whole snapshot.
-func (s *Server) buildSnapshot(ctx context.Context, keyHash string) (snap *tylerv1.AllowlistSnapshot, keyActive bool, err error) {
-	ctx, cancel := context.WithTimeout(ctx, snapshotBuildTimeout)
-	defer cancel()
-
-	// Must precede the CIDR query, which returns none for a disabled key. In the
-	// other order a key disabled in between would get its CIDRs, then a close.
-	activeHashes, err := s.db.ListActiveKeyHashes(ctx)
-	if err != nil {
-		return nil, false, err
-	}
-	ips, err := s.db.GetActiveIPs(ctx)
-	if err != nil {
-		return nil, false, err
-	}
-	cidrs, err := s.db.ListCIDRsForKeyHash(ctx, keyHash)
-	if err != nil {
-		return nil, false, err
-	}
-
-	return &tylerv1.AllowlistSnapshot{
-		Ips:         ips,
-		Cidrs:       cidrs,
-		GeneratedAt: timestamppb.New(time.Now().UTC()),
-	}, slices.Contains(activeHashes, keyHash), nil
 }
 
 func (s *Server) APIKeyInterceptor() grpc.StreamServerInterceptor {
@@ -256,10 +117,6 @@ func (s *Server) APIKeyInterceptor() grpc.StreamServerInterceptor {
 			ServerStream: ss,
 			ctx:          context.WithValue(ss.Context(), apiKeyHashContextKey, keyHash),
 		}
-		if err := s.db.MarkAPIKeyActivityByHash(ss.Context(), keyHash); err != nil {
-			log.Printf("grpc: mark activity failed: method=%s client=%s err=%v", info.FullMethod, client, err)
-		}
-
 		log.Printf("grpc: auth ok: method=%s client=%s", info.FullMethod, client)
 		err = handler(srv, wrapped)
 		if err != nil {
@@ -308,17 +165,13 @@ func (s *Server) validateAPIKeyAndHash(ctx context.Context) (string, error) {
 	}
 	key := bearer[len("Bearer "):]
 
-	hashes, err := s.db.ListActiveKeyHashes(ctx)
+	keyHash, err := s.access.AuthenticateKey(ctx, key)
+	if errors.Is(err, access.ErrInvalidKey) {
+		return "", status.Error(codes.Unauthenticated, "invalid API key")
+	}
 	if err != nil {
 		log.Printf("grpc: auth check db error: %v", err)
 		return "", status.Errorf(codes.Internal, "auth check failed")
 	}
-
-	for _, hash := range hashes {
-		if apikey.Matches(s.apiKeySalt, key, hash) {
-			return hash, nil
-		}
-	}
-
-	return "", status.Error(codes.Unauthenticated, "invalid API key")
+	return keyHash, nil
 }

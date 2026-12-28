@@ -13,6 +13,7 @@ import (
 	"google.golang.org/grpc/test/bufconn"
 
 	tylerv1 "github.com/endzyme/the-tyler/proto/gen/tyler/v1"
+	"github.com/endzyme/the-tyler/web-app/internal/access"
 	"github.com/endzyme/the-tyler/web-app/internal/apikey"
 	"github.com/endzyme/the-tyler/web-app/internal/db"
 	internalgrpc "github.com/endzyme/the-tyler/web-app/internal/grpc"
@@ -35,9 +36,10 @@ func CreateKey(t *testing.T, database *db.DB, key string) int64 {
 
 // Subscribe returns once the stream is registered for updates, along with the
 // initial snapshot.
-func Subscribe(t *testing.T, database *db.DB, key string) (*internalgrpc.Server, tylerv1.AllowlistService_SubscribeClient, *tylerv1.AllowlistSnapshot) {
+func Subscribe(t *testing.T, database *db.DB, key string) (*access.Service, tylerv1.AllowlistService_SubscribeClient, *tylerv1.AllowlistSnapshot) {
 	t.Helper()
-	srv := internalgrpc.NewServer(database, salt)
+	accessSvc := access.New(database, salt)
+	srv := internalgrpc.NewServer(accessSvc)
 	server := grpc.NewServer(grpc.ChainStreamInterceptor(srv.APIKeyInterceptor()))
 	tylerv1.RegisterAllowlistServiceServer(server, srv)
 	ln := bufconn.Listen(1 << 16)
@@ -63,11 +65,11 @@ func Subscribe(t *testing.T, database *db.DB, key string) (*internalgrpc.Server,
 	if err != nil {
 		t.Fatal(err)
 	}
-	for len(srv.ConnectedClientsByKeyHash()) == 0 {
+	for len(accessSvc.ConnectedClients()) == 0 {
 		if ctx.Err() != nil {
 			t.Fatal("subscriber was never registered")
 		}
 		time.Sleep(time.Millisecond)
 	}
-	return srv, stream, first
+	return accessSvc, stream, first
 }

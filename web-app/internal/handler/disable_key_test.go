@@ -26,12 +26,12 @@ func TestDisableKeyRemovesItsCIDRsBeforeDisconnecting(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	grpcSrv, stream, first := grpctest.Subscribe(t, database, "key")
+	accessSvc, stream, first := grpctest.Subscribe(t, database, "key")
 	if len(first.GetCidrs()) != 1 {
 		t.Fatalf("initial CIDRs = %v, want one", first.GetCidrs())
 	}
 
-	h, err := New(&config.Config{}, database, nil, grpcSrv, "test")
+	h, err := New(&config.Config{}, accessSvc, database, nil, "test")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -55,6 +55,10 @@ A Go HTTP server with server-rendered HTML using `html/template` and HTMX for in
 - Push a fresh snapshot to connected clients when the allowlist changes, and hourly so that expired IPs drop out
 - Serve the admin panel for managing authorized emails, IP records and API keys
 
+**Packages** (`web-app/internal`):
+- `access` holds the rules for who is allowed. Every change to emails, IPs, API keys or key networks goes through it, so the check, the write and the signal to connected clients happen together. It also builds each client's snapshot and runs the hourly expiry.
+- `handler` (HTTP) and `grpc` (streaming) call `access`. Handlers can read the database for display, but only through an interface that has no access-changing methods.
+
 **Key design decisions:**
 - The web app is the single source of truth for the allowlist
 - It has no knowledge of ports, services, or what the sync client does with the IP list
