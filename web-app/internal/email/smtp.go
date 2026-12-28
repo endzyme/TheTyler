@@ -2,7 +2,10 @@ package email
 
 import (
 	"context"
+	"crypto/tls"
+	"errors"
 	"fmt"
+	"net"
 	"net/smtp"
 	"strings"
 )
@@ -15,8 +18,8 @@ type smtpMailer struct {
 	from string
 }
 
-func (m *smtpMailer) SendMagicLink(_ context.Context, to, link string) error {
-	return m.send(to, "Your access link",
+func (m *smtpMailer) SendMagicLink(ctx context.Context, to, link string) error {
+	return m.send(ctx, to, "Your access link",
 		"Click the link below to authorize your IP address.\r\n"+
 			"This link expires in 15 minutes and can only be used once.\r\n"+
 			"\r\n"+
@@ -26,8 +29,8 @@ func (m *smtpMailer) SendMagicLink(_ context.Context, to, link string) error {
 	)
 }
 
-func (m *smtpMailer) SendExpiryNotice(_ context.Context, to, baseURL string) error {
-	return m.send(to, "Your access has expired",
+func (m *smtpMailer) SendExpiryNotice(ctx context.Context, to, baseURL string) error {
+	return m.send(ctx, to, "Your access has expired",
 		"Your authorized IP address has expired and has been removed from the allowlist.\r\n"+
 			"Sign in from the network you want to authorize to refresh it:\r\n"+
 			"\r\n"+
@@ -35,9 +38,7 @@ func (m *smtpMailer) SendExpiryNotice(_ context.Context, to, baseURL string) err
 	)
 }
 
-func (m *smtpMailer) send(to, subject, text string) error {
-	addr := fmt.Sprintf("%s:%d", m.host, m.port)
-
+func (m *smtpMailer) send(ctx context.Context, to, subject, text string) error {
 	// Strip CRLF to prevent SMTP header injection.
 	to = strings.NewReplacer("\r", "", "\n", "").Replace(to)
 	subject = strings.NewReplacer("\r", "", "\n", "").Replace(subject)
@@ -51,10 +52,57 @@ func (m *smtpMailer) send(to, subject, text string) error {
 			text,
 	)
 
-	var auth smtp.Auth
-	if m.user != "" {
-		auth = smtp.PlainAuth("", m.user, m.pass, m.host)
+	return m.deliver(ctx, to, body)
+}
+
+// deliver does what smtp.SendMail does, but gives up at ctx's deadline.
+// SendMail has no timeout, so a stalled server would block it forever.
+func (m *smtpMailer) deliver(ctx context.Context, to string, body []byte) error {
+	conn, err := new(net.Dialer).DialContext(ctx, "tcp", fmt.Sprintf("%s:%d", m.host, m.port))
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if deadline, ok := ctx.Deadline(); ok {
+		if err := conn.SetDeadline(deadline); err != nil {
+			return err
+		}
 	}
 
-	return smtp.SendMail(addr, auth, m.from, []string{to}, body)
+	c, err := smtp.NewClient(conn, m.host)
+	if err != nil {
+		return err
+	}
+	if ok, _ := c.Extension("STARTTLS"); ok {
+		if err := c.StartTLS(&tls.Config{ServerName: m.host}); err != nil {
+			return err
+		}
+	}
+	if m.user != "" {
+		if ok, _ := c.Extension("AUTH"); !ok {
+			return errors.New("smtp: server doesn't support AUTH")
+		}
+		if err := c.Auth(smtp.PlainAuth("", m.user, m.pass, m.host)); err != nil {
+			return err
+		}
+	}
+	if err := c.Mail(m.from); err != nil {
+		return err
+	}
+	if err := c.Rcpt(to); err != nil {
+		return err
+	}
+	w, err := c.Data()
+	if err != nil {
+		return err
+	}
+	if _, err := w.Write(body); err != nil {
+		return err
+	}
+	if err := w.Close(); err != nil {
+		return err
+	}
+	// The server has accepted the mail, so a failed goodbye must not cause a resend.
+	_ = c.Quit()
+	return nil
 }

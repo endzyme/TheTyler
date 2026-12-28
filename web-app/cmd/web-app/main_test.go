@@ -1,15 +1,19 @@
 package main
 
 import (
+	"context"
 	"database/sql"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/endzyme/the-tyler/web-app/internal/config"
 	"github.com/endzyme/the-tyler/web-app/internal/db"
+	"github.com/endzyme/the-tyler/web-app/internal/email"
 	internalgrpc "github.com/endzyme/the-tyler/web-app/internal/grpc"
 	"github.com/endzyme/the-tyler/web-app/internal/grpctest"
 )
@@ -95,4 +99,61 @@ func TestHSTSDoesNotCoverSubdomains(t *testing.T) {
 	if got := rec.Header().Get("Strict-Transport-Security"); got != "max-age=63072000" {
 		t.Errorf("Strict-Transport-Security = %q", got)
 	}
+}
+
+type stalledMailer struct {
+	email.Mailer
+	sends int
+}
+
+func (m *stalledMailer) SendExpiryNotice(ctx context.Context, _, _ string) error {
+	m.sends++
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestStalledMailServerDoesNotBlockMaintenance(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.db")
+	synctest.Test(t, func(t *testing.T) {
+		database, err := db.Open("file:"+path, 90)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer database.Close()
+		for i := range 20 {
+			addr := fmt.Sprintf("user%d@example.com", i)
+			if err := database.AddAuthorizedEmail(t.Context(), addr); err != nil {
+				t.Fatal(err)
+			}
+			if err := database.UpsertIPRecord(t.Context(), addr, "203.0.113.7"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		raw, err := sql.Open("sqlite", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer raw.Close()
+		if _, err := raw.Exec(`UPDATE ip_records SET authed_at = '1990-01-01T00:00:00Z'`); err != nil {
+			t.Fatal(err)
+		}
+
+		mailer := &stalledMailer{}
+		start := time.Now()
+		runMaintenanceOnce(t.Context(), database, mailer, internalgrpc.NewServer(database, "salt"), &config.Config{})
+
+		if got := time.Since(start); got != expiryNoticesTimeout {
+			t.Errorf("run took %s, want %s", got, expiryNoticesTimeout)
+		}
+		if want := int(expiryNoticesTimeout / expiryNoticeTimeout); mailer.sends != want {
+			t.Errorf("tried %d recipients, want %d", mailer.sends, want)
+		}
+		unnotified, err := database.ListExpiredUnnotifiedEmails(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(unnotified) != 20 {
+			t.Errorf("%d users left to notify, want all 20", len(unnotified))
+		}
+	})
 }
