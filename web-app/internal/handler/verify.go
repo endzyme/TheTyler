@@ -30,7 +30,7 @@ func (h *Handler) verify(w http.ResponseWriter, r *http.Request) {
 	}
 
 	hash := tokenHash(raw)
-	used, err := h.db.IsTokenUsed(r.Context(), hash)
+	used, err := h.store.IsTokenUsed(r.Context(), hash)
 	if err != nil {
 		h.renderError(w, r, "Internal error.", http.StatusInternalServerError)
 		return
@@ -45,7 +45,7 @@ func (h *Handler) verify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.db.MarkTokenUsed(r.Context(), hash); err != nil {
+	if err := h.store.MarkTokenUsed(r.Context(), hash); err != nil {
 		if errors.Is(err, db.ErrTokenAlreadyUsed) {
 			if _, _, err := session.Get(r, h.cfg.MagicLinkSecret); err == nil {
 				http.Redirect(w, r, "/", http.StatusSeeOther)

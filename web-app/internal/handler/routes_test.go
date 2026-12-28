@@ -8,9 +8,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/endzyme/the-tyler/web-app/internal/access"
 	"github.com/endzyme/the-tyler/web-app/internal/config"
 	"github.com/endzyme/the-tyler/web-app/internal/db"
-	internalgrpc "github.com/endzyme/the-tyler/web-app/internal/grpc"
 )
 
 func newTestHandler(t *testing.T) *Handler {
@@ -20,7 +20,7 @@ func newTestHandler(t *testing.T) *Handler {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { database.Close() })
-	h, err := New(&config.Config{}, database, nil, internalgrpc.NewServer(database, "salt"), "test")
+	h, err := New(&config.Config{}, access.New(database, "salt"), database, nil, "test")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,7 +53,7 @@ func TestAdminAddStoresOnlyTheAddress(t *testing.T) {
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	h.adminEmails(httptest.NewRecorder(), req)
 
-	emails, err := h.db.ListAuthorizedEmails(t.Context())
+	emails, err := h.store.ListAuthorizedEmails(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}

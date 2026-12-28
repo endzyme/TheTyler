@@ -1,0 +1,59 @@
+package access
+
+import (
+	"context"
+	"log"
+	"time"
+)
+
+const (
+	expiryNoticeTimeout = 30 * time.Second
+	// Caps all notices in one run, so that a stalled mail server cannot hold up
+	// the next run and the revocations it pushes.
+	expiryNoticesTimeout = 5 * time.Minute
+)
+
+type ExpiryMailer interface {
+	SendExpiryNotice(ctx context.Context, to, baseURL string) error
+}
+
+// ExpireIPs makes clients drop IPs that have passed their TTL, then emails the
+// users affected. Run it regularly: nothing else signals an expiry.
+func (s *Service) ExpireIPs(ctx context.Context, mailer ExpiryMailer, baseURL string) {
+	// Must precede the emails: they say the IP has been removed, and a stalled
+	// mail server must not delay revocation.
+	s.notifyAll()
+
+	emails, err := s.db.ListExpiredUnnotifiedEmails(ctx)
+	if err != nil {
+		log.Printf("expiry: list expired: %v", err)
+		return
+	}
+
+	batchCtx, cancel := context.WithTimeout(ctx, expiryNoticesTimeout)
+	defer cancel()
+	sent := 0
+	for i, addr := range emails {
+		if batchCtx.Err() != nil {
+			log.Printf("expiry: out of time; leaving %d expiry notice(s) for the next run", len(emails)-i)
+			break
+		}
+		if err := sendExpiryNotice(batchCtx, mailer, addr, baseURL); err != nil {
+			log.Printf("expiry: send notice to %q: %v", addr, err)
+			continue // leave unnotified so it retries on the next run
+		}
+		sent++
+		if err := s.db.MarkExpiredNotifiedForEmail(ctx, addr); err != nil {
+			log.Printf("expiry: mark notified %q: %v", addr, err)
+		}
+	}
+	if sent > 0 {
+		log.Printf("expiry: sent notices to %d recipient(s)", sent)
+	}
+}
+
+func sendExpiryNotice(ctx context.Context, mailer ExpiryMailer, addr, baseURL string) error {
+	ctx, cancel := context.WithTimeout(ctx, expiryNoticeTimeout)
+	defer cancel()
+	return mailer.SendExpiryNotice(ctx, addr, baseURL)
+}

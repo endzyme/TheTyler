@@ -14,6 +14,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/keepalive"
 
+	"github.com/endzyme/the-tyler/web-app/internal/access"
 	"github.com/endzyme/the-tyler/web-app/internal/config"
 	"github.com/endzyme/the-tyler/web-app/internal/db"
 	"github.com/endzyme/the-tyler/web-app/internal/email"
@@ -57,15 +58,9 @@ func securityHeaders(cfg *config.Config, next http.Handler) http.Handler {
 	})
 }
 
-const (
-	maintenanceInterval = time.Hour
-	expiryNoticeTimeout = 30 * time.Second
-	// Caps all notices in one run, so that a stalled mail server cannot hold up
-	// the next run and the revocations it pushes.
-	expiryNoticesTimeout = 5 * time.Minute
-)
+const maintenanceInterval = time.Hour
 
-func runMaintenance(ctx context.Context, database *db.DB, mailer email.Mailer, grpcSrv *internalgrpc.Server, cfg *config.Config) {
+func runMaintenance(ctx context.Context, database *db.DB, accessSvc *access.Service, mailer email.Mailer, cfg *config.Config) {
 	timer := time.NewTimer(time.Minute)
 	defer timer.Stop()
 
@@ -74,54 +69,20 @@ func runMaintenance(ctx context.Context, database *db.DB, mailer email.Mailer, g
 		case <-ctx.Done():
 			return
 		case <-timer.C:
-			runMaintenanceOnce(ctx, database, mailer, grpcSrv, cfg)
+			runMaintenanceOnce(ctx, database, accessSvc, mailer, cfg)
 			timer.Reset(maintenanceInterval)
 		}
 	}
 }
 
-func runMaintenanceOnce(ctx context.Context, database *db.DB, mailer email.Mailer, grpcSrv *internalgrpc.Server, cfg *config.Config) {
-	// Must precede the emails: they say the IP has been removed, and a stalled
-	// mail server must not delay revocation.
-	grpcSrv.NotifyAll()
-
-	emails, err := database.ListExpiredUnnotifiedEmails(ctx)
-	if err != nil {
-		log.Printf("maintenance: list expired: %v", err)
-	} else {
-		batchCtx, cancel := context.WithTimeout(ctx, expiryNoticesTimeout)
-		defer cancel()
-		sent := 0
-		for i, addr := range emails {
-			if batchCtx.Err() != nil {
-				log.Printf("maintenance: out of time; leaving %d expiry notice(s) for the next run", len(emails)-i)
-				break
-			}
-			if err := sendExpiryNotice(batchCtx, mailer, addr, cfg.BaseURL); err != nil {
-				log.Printf("maintenance: send expiry notice to %q: %v", addr, err)
-				continue // leave unnotified so it retries on the next run
-			}
-			sent++
-			if err := database.MarkExpiredNotifiedForEmail(ctx, addr); err != nil {
-				log.Printf("maintenance: mark notified %q: %v", addr, err)
-			}
-		}
-		if sent > 0 {
-			log.Printf("maintenance: sent expiry notices to %d recipient(s)", sent)
-		}
-	}
+func runMaintenanceOnce(ctx context.Context, database *db.DB, accessSvc *access.Service, mailer email.Mailer, cfg *config.Config) {
+	accessSvc.ExpireIPs(ctx, mailer, cfg.BaseURL)
 
 	// A record must outlive its token, or the link could be used again. The 24h
 	// minimum covers links sent before an operator shortened TokenExpiry.
 	if err := database.DeleteExpiredTokens(ctx, max(24*time.Hour, cfg.TokenExpiry)); err != nil {
 		log.Printf("maintenance: delete expired tokens: %v", err)
 	}
-}
-
-func sendExpiryNotice(ctx context.Context, mailer email.Mailer, addr, baseURL string) error {
-	ctx, cancel := context.WithTimeout(ctx, expiryNoticeTimeout)
-	defer cancel()
-	return mailer.SendExpiryNotice(ctx, addr, baseURL)
 }
 
 // version is the release version, injected at build time via -ldflags
@@ -146,8 +107,10 @@ func main() {
 	}
 	defer database.Close()
 
+	accessSvc := access.New(database, cfg.APIKeySalt)
+
 	for _, adminEmail := range cfg.AdminEmails {
-		if err := database.AddAuthorizedEmail(context.Background(), adminEmail); err != nil {
+		if err := accessSvc.AddEmail(context.Background(), adminEmail); err != nil {
 			log.Fatalf("seeding admin email %s: %v", adminEmail, err)
 		}
 		log.Printf("admin email authorized: %s", adminEmail)
@@ -166,7 +129,7 @@ func main() {
 		log.Fatalf("email: %v", err)
 	}
 
-	grpcSrv := internalgrpc.NewServer(database, cfg.APIKeySalt)
+	grpcSrv := internalgrpc.NewServer(accessSvc)
 	grpcServer := grpc.NewServer(
 		grpc.ChainStreamInterceptor(grpcSrv.APIKeyInterceptor()),
 		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
@@ -180,7 +143,7 @@ func main() {
 	)
 	tylerv1.RegisterAllowlistServiceServer(grpcServer, grpcSrv)
 
-	h, err := handler.New(cfg, database, mailer, grpcSrv, version)
+	h, err := handler.New(cfg, accessSvc, database, mailer, version)
 	if err != nil {
 		log.Fatalf("handler: %v", err)
 	}
@@ -219,7 +182,7 @@ func main() {
 		}
 	}()
 
-	go runMaintenance(ctx, database, mailer, grpcSrv, cfg)
+	go runMaintenance(ctx, database, accessSvc, mailer, cfg)
 
 	<-ctx.Done()
 	log.Println("shutting down...")

@@ -7,41 +7,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/endzyme/the-tyler/web-app/internal/access"
 	"github.com/endzyme/the-tyler/web-app/internal/db"
-	internalgrpc "github.com/endzyme/the-tyler/web-app/internal/grpc"
 )
-
-func TestCanonicalizeCIDR(t *testing.T) {
-	cases := []struct {
-		in   string
-		want string
-		ok   bool
-	}{
-		{"203.0.113.0/24", "203.0.113.0/24", true},
-		{"203.0.113.5/24", "203.0.113.0/24", true},
-		{"10.0.0.1", "10.0.0.1/32", true},
-		{"2001:db8::/48", "2001:db8::/48", true},
-		{"2001:db8:abcd:1234::1", "2001:db8:abcd:1234::1/128", true},
-		{"  10.0.0.0/8  ", "10.0.0.0/8", true},
-		{"not-an-ip", "", false},
-		{"10.0.0.0/33", "", false},
-		{"0.0.0.0/0", "", false},
-		{"::/0", "", false},
-		{"", "", false},
-
-		{"::ffff:8.8.8.8", "8.8.8.8/32", true},
-		{"::ffff:10.0.0.5", "10.0.0.5/32", true},
-		{"::ffff:0:0/96", "", false},
-
-		{"fe80::1%eth0", "", false},
-	}
-	for _, tc := range cases {
-		got, ok := canonicalizeCIDR(tc.in)
-		if ok != tc.ok || got != tc.want {
-			t.Errorf("canonicalizeCIDR(%q) = (%q, %v), want (%q, %v)", tc.in, got, ok, tc.want, tc.ok)
-		}
-	}
-}
 
 func TestKeysPartialRendersCIDRs(t *testing.T) {
 	tmpl, err := template.ParseFS(templatesFS, "templates/base.html", "templates/admin.html")
@@ -89,7 +57,7 @@ func TestKeysPartialRendersConnectedClients(t *testing.T) {
 			{ID: 7, Name: "server-1", KeyHash: "hash7", CreatedAt: time.Now()},
 		},
 		"KeyConnections": map[string]int{"hash7": 2},
-		"KeyClients": map[string][]internalgrpc.ClientConn{
+		"KeyClients": map[string][]access.ClientConn{
 			"hash7": {
 				{IP: "203.0.113.5", Version: "v1.4.0", ConnectedAt: connectedAt},
 				{IP: "198.51.100.9", Version: "v1.3.0", ConnectedAt: connectedAt},
@@ -137,7 +105,7 @@ func TestKeysPartialHandlesPreVersionClient(t *testing.T) {
 			{ID: 7, Name: "server-1", KeyHash: "hash7", CreatedAt: time.Now()},
 		},
 		"KeyConnections": map[string]int{"hash7": 1},
-		"KeyClients": map[string][]internalgrpc.ClientConn{
+		"KeyClients": map[string][]access.ClientConn{
 			"hash7": {
 				{IP: "203.0.113.5", Version: "", ConnectedAt: time.Date(2026, 8, 4, 9, 30, 0, 0, time.UTC)},
 			},

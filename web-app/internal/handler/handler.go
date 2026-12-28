@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -15,10 +16,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/endzyme/the-tyler/web-app/internal/access"
 	"github.com/endzyme/the-tyler/web-app/internal/config"
 	"github.com/endzyme/the-tyler/web-app/internal/db"
 	"github.com/endzyme/the-tyler/web-app/internal/email"
-	internalgrpc "github.com/endzyme/the-tyler/web-app/internal/grpc"
 	"github.com/endzyme/the-tyler/web-app/internal/session"
 )
 
@@ -28,11 +29,23 @@ var templatesFS embed.FS
 //go:embed static/favicon.svg
 var faviconSVG []byte
 
+// store is the part of the database that handlers may use directly. It leaves out
+// everything that changes access, which must go through access.Service so that
+// sync clients are signaled.
+type store interface {
+	ListAuthorizedEmails(ctx context.Context) ([]db.AuthorizedEmail, error)
+	ListIPRecords(ctx context.Context) ([]db.IPRecord, error)
+	ListAPIKeys(ctx context.Context) ([]db.APIKey, error)
+	ListAPIKeyCIDRsByKeyID(ctx context.Context) (map[int64][]string, error)
+	IsTokenUsed(ctx context.Context, tokenHash string) (bool, error)
+	MarkTokenUsed(ctx context.Context, tokenHash string) error
+}
+
 type Handler struct {
 	cfg           *config.Config
-	db            *db.DB
+	access        *access.Service
+	store         store
 	mailer        email.Mailer
-	grpcSrv       *internalgrpc.Server
 	version       string
 	tmplMu        sync.RWMutex
 	tmplCache     map[string]*template.Template
@@ -40,12 +53,12 @@ type Handler struct {
 	submitLimiter *rateLimiter
 }
 
-func New(cfg *config.Config, database *db.DB, mailer email.Mailer, grpcSrv *internalgrpc.Server, version string) (*Handler, error) {
+func New(cfg *config.Config, accessSvc *access.Service, database *db.DB, mailer email.Mailer, version string) (*Handler, error) {
 	h := &Handler{
 		cfg:           cfg,
-		db:            database,
+		access:        accessSvc,
+		store:         database,
 		mailer:        mailer,
-		grpcSrv:       grpcSrv,
 		version:       version,
 		tmplCache:     make(map[string]*template.Template),
 		submitLimiter: newRateLimiter(5, 5*time.Minute),
