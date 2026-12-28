@@ -12,6 +12,7 @@ import (
 	"log"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 
@@ -128,6 +129,49 @@ func (m *Manager) Ensure(ips []string) error {
 		return nil
 	}
 
+	if err := m.ensureStructure(conn, table, false); err != nil {
+		return err
+	}
+	return m.ApplySnapshot(ips)
+}
+
+// EnsureStartup creates the structure before any snapshot has arrived, so the
+// ports are not left open after a reboot. If the rules survived (a client
+// restart) it changes nothing: the server-assigned CIDRs are not known yet, and
+// rebuilding without them would cut off their access.
+func (m *Manager) EnsureStartup() error {
+	conn, err := nftables.New()
+	if err != nil {
+		return fmt.Errorf("open nftables conn: %w", err)
+	}
+
+	table, err := m.findTable(conn)
+	if err != nil {
+		return fmt.Errorf("find table: %w", err)
+	}
+	if table == nil {
+		return fmt.Errorf("table %q (family %d) not found; operator must create it", m.tableName, m.tableFamily)
+	}
+
+	// The kernel refuses to delete a chain that is still jumped to, so the jump
+	// existing implies the chain does too.
+	jumpExists, err := m.jumpRuleExists(conn, table)
+	if err != nil {
+		return err
+	}
+	if jumpExists {
+		log.Printf("[nft] rules already in place; leaving them unchanged until the first snapshot")
+		return nil
+	}
+
+	return m.ensureStructure(conn, table, true)
+}
+
+// ensureStructure creates or repairs everything except the contents of the
+// dynamic IP sets. keepStatic preserves static sets that already have entries,
+// for callers that do not know the server-assigned CIDRs yet.
+func (m *Manager) ensureStructure(conn *nftables.Conn, table *nftables.Table, keepStatic bool) error {
+	var err error
 	var ipSet4, ipSet6 *nftables.Set
 	if m.supportsV4() {
 		ipSet4, err = m.findOrCreateSet(conn, table, tylerIPSetName, nftables.TypeIPAddr, false)
@@ -151,11 +195,11 @@ func (m *Manager) Ensure(ips []string) error {
 	}
 
 	staticNets4, staticNets6 := m.staticNetsSnapshot()
-	staticSet4, err := m.ensureStaticSet(conn, table, tylerStaticSetName, nftables.TypeIPAddr, staticNets4, m.supportsV4())
+	staticSet4, err := m.ensureStaticSet(conn, table, tylerStaticSetName, nftables.TypeIPAddr, staticNets4, m.supportsV4(), keepStatic)
 	if err != nil {
 		return fmt.Errorf("ensure IPv4 static set: %w", err)
 	}
-	staticSet6, err := m.ensureStaticSet(conn, table, tylerStaticSetNameV6, nftables.TypeIP6Addr, staticNets6, m.supportsV6())
+	staticSet6, err := m.ensureStaticSet(conn, table, tylerStaticSetNameV6, nftables.TypeIP6Addr, staticNets6, m.supportsV6(), keepStatic)
 	if err != nil {
 		return fmt.Errorf("ensure IPv6 static set: %w", err)
 	}
@@ -208,8 +252,7 @@ func (m *Manager) Ensure(ips []string) error {
 	if err := m.ensureJumpRule(conn, table, portSet); err != nil {
 		return fmt.Errorf("ensure jump rule: %w", err)
 	}
-
-	return m.ApplySnapshot(ips)
+	return nil
 }
 
 func (m *Manager) ApplySnapshot(ips []string) error {
@@ -276,7 +319,23 @@ func (m *Manager) ApplySnapshot(ips []string) error {
 	return nil
 }
 
-func (m *Manager) ensureStaticSet(conn *nftables.Conn, table *nftables.Table, name string, keyType nftables.SetDatatype, nets []*net.IPNet, supported bool) (*nftables.Set, error) {
+func (m *Manager) ensureStaticSet(conn *nftables.Conn, table *nftables.Table, name string, keyType nftables.SetDatatype, nets []*net.IPNet, supported, keep bool) (*nftables.Set, error) {
+	if keep {
+		existing, err := m.findSetByName(conn, table, name)
+		if err != nil {
+			return nil, err
+		}
+		if existing != nil {
+			elements, err := conn.GetSetElements(existing)
+			if err != nil {
+				return nil, fmt.Errorf("get elements of %q: %w", name, err)
+			}
+			if len(elements) > 0 {
+				return existing, nil
+			}
+		}
+	}
+
 	if len(nets) > 0 && supported {
 		set, err := m.findOrCreateSet(conn, table, name, keyType, true)
 		if err != nil {
@@ -499,6 +558,23 @@ func (m *Manager) findChain(conn *nftables.Conn, table *nftables.Table, name str
 		}
 	}
 	return nil, nil
+}
+
+func (m *Manager) jumpRuleExists(conn *nftables.Conn, table *nftables.Table) (bool, error) {
+	inputChain, err := m.findChain(conn, table, "input")
+	if err != nil {
+		return false, fmt.Errorf("find input chain: %w", err)
+	}
+	if inputChain == nil {
+		return false, nil
+	}
+	rules, err := conn.GetRules(table, inputChain)
+	if err != nil {
+		return false, fmt.Errorf("get input chain rules: %w", err)
+	}
+	return slices.ContainsFunc(rules, func(r *nftables.Rule) bool {
+		return ruleJumpsTo(r, tylerChainName)
+	}), nil
 }
 
 func (m *Manager) ensureJumpRule(conn *nftables.Conn, table *nftables.Table, portSet *nftables.Set) error {

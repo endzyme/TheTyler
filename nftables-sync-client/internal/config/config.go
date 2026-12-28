@@ -117,6 +117,15 @@ func parsePortSpecs(s string) ([]PortRange, error) {
 	if len(ranges) == 0 {
 		return nil, fmt.Errorf("at least one port or range required")
 	}
+	// The kernel rejects overlapping intervals in a set, which would leave no
+	// rules at all. It accepts exact duplicates, so those stay valid.
+	for i, a := range ranges {
+		for _, b := range ranges[i+1:] {
+			if a != b && a.Start <= b.End && b.Start <= a.End {
+				return nil, fmt.Errorf("%s overlaps %s", a, b)
+			}
+		}
+	}
 	return ranges, nil
 }
 

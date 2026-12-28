@@ -37,19 +37,33 @@ func (b bearerToken) GetRequestMetadata(_ context.Context, _ ...string) (map[str
 
 func (b bearerToken) RequireTransportSecurity() bool { return b.requireTLS }
 
-type Syncer struct {
-	cfg       *config.Config
-	nft       *nft.Manager
-	version   string
-	lastMu    sync.Mutex
-	lastIPs   []string // last received user IPs, nil until first message
-	lastCIDRs []string
+type firewall interface {
+	EnsureStartup() error
+	Ensure(ips []string) error
+	ApplySnapshot(ips []string) error
+	SetServerCIDRs(cidrs []string)
 }
 
-func New(cfg *config.Config, nftMgr *nft.Manager, version string) *Syncer {
+var _ firewall = (*nft.Manager)(nil)
+
+type Syncer struct {
+	cfg     *config.Config
+	fw      firewall
+	version string
+
+	// mu is held while applying, not just while reading or writing the fields
+	// below, so an older list can never be applied after a newer one.
+	mu sync.Mutex
+	// haveSnapshot is separate because an empty snapshot decodes to nil lastIPs.
+	haveSnapshot bool
+	lastIPs      []string
+	lastCIDRs    []string
+}
+
+func New(cfg *config.Config, fw firewall, version string) *Syncer {
 	return &Syncer{
 		cfg:     cfg,
-		nft:     nftMgr,
+		fw:      fw,
 		version: version,
 	}
 }
@@ -57,8 +71,9 @@ func New(cfg *config.Config, nftMgr *nft.Manager, version string) *Syncer {
 func (s *Syncer) Run(ctx context.Context) error {
 	go s.periodicEnsure(ctx)
 
-	backoff := time.Second
+	const minBackoff = time.Second
 	const maxBackoff = 60 * time.Second
+	backoff := minBackoff
 
 	for {
 		if ctx.Err() != nil {
@@ -66,17 +81,16 @@ func (s *Syncer) Run(ctx context.Context) error {
 		}
 
 		log.Printf("[syncer] connecting to %s", s.cfg.GRPCServer)
-		err := s.runOnce(ctx)
+		gotSnapshot, err := s.runOnce(ctx)
 		if ctx.Err() != nil {
 			return nil
-		}
-		if err == nil {
-			backoff = time.Second
-			continue
 		}
 		if status.Code(err) == codes.Unauthenticated {
 			log.Printf("[syncer] authentication failed (API key revoked/invalid); stopping automatic retries")
 			return fmt.Errorf("authentication failed: %w", err)
+		}
+		if gotSnapshot {
+			backoff = minBackoff
 		}
 		log.Printf("[syncer] stream error: %v; retrying in %s", err, backoff)
 
@@ -93,7 +107,7 @@ func (s *Syncer) Run(ctx context.Context) error {
 	}
 }
 
-func (s *Syncer) runOnce(ctx context.Context) error {
+func (s *Syncer) runOnce(ctx context.Context) (gotSnapshot bool, err error) {
 	transportCreds := credentials.TransportCredentials(credentials.NewClientTLSFromCert(nil, ""))
 	requireTLS := true
 	if s.cfg.DevAllowInsecureGRPC {
@@ -114,7 +128,7 @@ func (s *Syncer) runOnce(ctx context.Context) error {
 	)
 	if err != nil {
 		log.Printf("[syncer] dial failed: server=%s err=%v", s.cfg.GRPCServer, err)
-		return fmt.Errorf("dial: %w", err)
+		return false, fmt.Errorf("dial: %w", err)
 	}
 	defer conn.Close()
 
@@ -123,94 +137,72 @@ func (s *Syncer) runOnce(ctx context.Context) error {
 	stream, err := client.Subscribe(ctx, &tylerv1.SubscribeRequest{ClientVersion: s.version})
 	if err != nil {
 		if status.Code(err) == codes.Unauthenticated {
-			return err
+			return false, err
 		}
 		log.Printf("[syncer] subscribe failed: server=%s err=%v", s.cfg.GRPCServer, err)
-		return fmt.Errorf("subscribe: %w", err)
+		return false, fmt.Errorf("subscribe: %w", err)
 	}
 
 	log.Printf("[syncer] connected; waiting for snapshots")
 
-	// If this is the first-ever connect (no snapshot yet), defer all nftables
-	// sync work until the first snapshot arrives so we never apply an empty
-	// snapshot implicitly.
-	s.lastMu.Lock()
-	last := s.lastIPs
-	s.lastMu.Unlock()
-
+	// Rules may have drifted while disconnected, so the first snapshot on each
+	// stream gets a full Ensure.
 	needsEnsure := true
-	if last != nil {
-		if err := s.nft.Ensure(last); err != nil {
-			log.Printf("[syncer] ensure on connect failed: %v", err)
-		} else {
-			needsEnsure = false
-		}
-	} else {
-		log.Printf("[syncer] no prior snapshot; waiting for first snapshot before nftables sync")
-	}
-
 	for {
 		snapshot, err := stream.Recv()
 		if err == io.EOF {
 			log.Printf("[syncer] stream closed by server")
-			return fmt.Errorf("stream closed by server")
+			return gotSnapshot, fmt.Errorf("stream closed by server")
 		}
 		if err != nil {
 			if status.Code(err) == codes.Unauthenticated {
-				return err
+				return gotSnapshot, err
 			}
 			log.Printf("[syncer] recv failed: %v", err)
-			return fmt.Errorf("recv: %w", err)
+			return gotSnapshot, fmt.Errorf("recv: %w", err)
 		}
+		gotSnapshot = true
 
 		ips := snapshot.GetIps()
 		cidrs := snapshot.GetCidrs()
 		log.Printf("[syncer] received snapshot: %d IPs, %d operator CIDRs (generated_at=%s)",
 			len(ips), len(cidrs), snapshot.GetGeneratedAt().AsTime().Format(time.RFC3339))
 
-		// Operator CIDRs feed the static "always-allowed" sets, whose presence
-		// also drives accept-rule structure. When they change we must run a full
-		// Ensure (not the fast IP-only ApplySnapshot) so the chain rules and set
-		// membership are rebuilt for the merged config+server list.
-		//
-		// lastCIDRs tracks what the manager currently holds, and is therefore
-		// updated together with SetServerCIDRs rather than after a successful
-		// Ensure. Recording it only on success would desync the two: a failed
-		// Ensure would leave the manager holding the new set while lastCIDRs
-		// still named the old one, so a snapshot reverting to the old value
-		// would compare equal, skip SetServerCIDRs, and let the retried Ensure
-		// install CIDRs the operator had already revoked.
-		s.lastMu.Lock()
-		cidrsChanged := !slices.Equal(cidrs, s.lastCIDRs)
-		if cidrsChanged {
-			s.lastCIDRs = cidrs
-		}
-		s.lastMu.Unlock()
-		if cidrsChanged {
-			s.nft.SetServerCIDRs(cidrs)
-			needsEnsure = true
-		}
-
-		if needsEnsure {
-			if err := s.nft.Ensure(ips); err != nil {
-				log.Printf("[syncer] ensure failed: %v", err)
-				continue
-			}
-			needsEnsure = false
-		} else if err := s.nft.ApplySnapshot(ips); err != nil {
+		err = s.applySnapshot(ips, cidrs, needsEnsure)
+		if err != nil {
 			log.Printf("[syncer] apply snapshot failed: %v", err)
-			// Retry full ensure on next snapshot in case structure drifted.
-			needsEnsure = true
-			continue
 		}
-
-		s.lastMu.Lock()
-		s.lastIPs = ips
-		s.lastMu.Unlock()
+		needsEnsure = err != nil
 	}
 }
 
+// applySnapshot records the snapshot as the desired state before applying it, so
+// that after a failure the periodic ensure retries this list, not the previous
+// one.
+func (s *Syncer) applySnapshot(ips, cidrs []string, needsEnsure bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.haveSnapshot = true
+	s.lastIPs = ips
+
+	// Operator CIDRs decide which accept rules exist, so a change needs a full
+	// Ensure rather than the IP-only ApplySnapshot.
+	if !slices.Equal(cidrs, s.lastCIDRs) {
+		s.lastCIDRs = cidrs
+		s.fw.SetServerCIDRs(cidrs)
+		needsEnsure = true
+	}
+
+	if needsEnsure {
+		return s.fw.Ensure(ips)
+	}
+	return s.fw.ApplySnapshot(ips)
+}
+
 func (s *Syncer) periodicEnsure(ctx context.Context) {
+	s.ensure()
+
 	interval := time.Duration(s.cfg.EnsureIntervalSeconds) * time.Second
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -220,20 +212,26 @@ func (s *Syncer) periodicEnsure(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			s.lastMu.Lock()
-			ips := s.lastIPs
-			s.lastMu.Unlock()
-
-			if ips == nil {
-				log.Printf("[syncer] periodic ensure: no snapshot yet, skipping")
-				continue
-			}
-
-			log.Printf("[syncer] periodic ensure: verifying nftables structure")
-			if err := s.nft.Ensure(ips); err != nil {
-				log.Printf("[syncer] periodic ensure failed: %v", err)
-			}
+			s.ensure()
 		}
+	}
+}
+
+func (s *Syncer) ensure() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if !s.haveSnapshot {
+		log.Printf("[syncer] no snapshot yet: checking that nftables rules exist")
+		if err := s.fw.EnsureStartup(); err != nil {
+			log.Printf("[syncer] startup ensure failed: %v; retrying every %ds until a snapshot arrives", err, s.cfg.EnsureIntervalSeconds)
+		}
+		return
+	}
+
+	log.Printf("[syncer] periodic ensure: verifying nftables structure")
+	if err := s.fw.Ensure(s.lastIPs); err != nil {
+		log.Printf("[syncer] periodic ensure failed: %v", err)
 	}
 }
 
