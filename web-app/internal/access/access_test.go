@@ -52,7 +52,7 @@ func TestChangesSignalTheClientsTheyAffect(t *testing.T) {
 			return s.RemoveEmail(ctx, user)
 		}, true, true},
 		{"expire IPs", func(ctx context.Context, s *Service, _ int64) error {
-			s.ExpireIPs(ctx, nil, "")
+			s.expireIPs(ctx, nil, "")
 			return nil
 		}, true, true},
 		{"add key network", func(ctx context.Context, s *Service, id int64) error {

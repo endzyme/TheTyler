@@ -7,6 +7,9 @@ import (
 )
 
 const (
+	expiryStartDelay = time.Minute
+	expiryInterval   = time.Hour
+
 	expiryNoticeTimeout = 30 * time.Second
 	// Caps all notices in one run, so that a stalled mail server cannot hold up
 	// the next run and the revocations it pushes.
@@ -17,9 +20,24 @@ type ExpiryMailer interface {
 	SendExpiryNotice(ctx context.Context, to, baseURL string) error
 }
 
-// ExpireIPs makes clients drop IPs that have passed their TTL, then emails the
-// users affected. Run it regularly: nothing else signals an expiry.
-func (s *Service) ExpireIPs(ctx context.Context, mailer ExpiryMailer, baseURL string) {
+// RunExpiry makes clients drop IPs that have passed their TTL, and emails the
+// users affected, every hour until ctx is done. Nothing else signals an expiry.
+func (s *Service) RunExpiry(ctx context.Context, mailer ExpiryMailer, baseURL string) {
+	timer := time.NewTimer(expiryStartDelay)
+	defer timer.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			s.expireIPs(ctx, mailer, baseURL)
+			timer.Reset(expiryInterval)
+		}
+	}
+}
+
+func (s *Service) expireIPs(ctx context.Context, mailer ExpiryMailer, baseURL string) {
 	// Must precede the emails: they say the IP has been removed, and a stalled
 	// mail server must not delay revocation.
 	s.notifyAll()

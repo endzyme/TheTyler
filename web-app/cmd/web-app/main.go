@@ -58,30 +58,27 @@ func securityHeaders(cfg *config.Config, next http.Handler) http.Handler {
 	})
 }
 
-const maintenanceInterval = time.Hour
+const tokenCleanupInterval = time.Hour
 
-func runMaintenance(ctx context.Context, database *db.DB, accessSvc *access.Service, mailer email.Mailer, cfg *config.Config) {
-	timer := time.NewTimer(time.Minute)
-	defer timer.Stop()
+func runTokenCleanup(ctx context.Context, database *db.DB, tokenExpiry time.Duration) {
+	ticker := time.NewTicker(tokenCleanupInterval)
+	defer ticker.Stop()
 
 	for {
+		deleteExpiredTokens(ctx, database, tokenExpiry)
 		select {
 		case <-ctx.Done():
 			return
-		case <-timer.C:
-			runMaintenanceOnce(ctx, database, accessSvc, mailer, cfg)
-			timer.Reset(maintenanceInterval)
+		case <-ticker.C:
 		}
 	}
 }
 
-func runMaintenanceOnce(ctx context.Context, database *db.DB, accessSvc *access.Service, mailer email.Mailer, cfg *config.Config) {
-	accessSvc.ExpireIPs(ctx, mailer, cfg.BaseURL)
-
+func deleteExpiredTokens(ctx context.Context, database *db.DB, tokenExpiry time.Duration) {
 	// A record must outlive its token, or the link could be used again. The 24h
 	// minimum covers links sent before an operator shortened TokenExpiry.
-	if err := database.DeleteExpiredTokens(ctx, max(24*time.Hour, cfg.TokenExpiry)); err != nil {
-		log.Printf("maintenance: delete expired tokens: %v", err)
+	if err := database.DeleteExpiredTokens(ctx, max(24*time.Hour, tokenExpiry)); err != nil {
+		log.Printf("token cleanup: %v", err)
 	}
 }
 
@@ -182,7 +179,8 @@ func main() {
 		}
 	}()
 
-	go runMaintenance(ctx, database, accessSvc, mailer, cfg)
+	go accessSvc.RunExpiry(ctx, mailer, cfg.BaseURL)
+	go runTokenCleanup(ctx, database, cfg.TokenExpiry)
 
 	<-ctx.Done()
 	log.Println("shutting down...")

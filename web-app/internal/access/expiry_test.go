@@ -58,7 +58,7 @@ func TestStalledMailServerDoesNotBlockExpiry(t *testing.T) {
 		// middle of a send and never at the same instant as the send's own limit.
 		mailer := &stalledMailer{firstSend: 10 * time.Second}
 		start := time.Now()
-		New(database, "salt").ExpireIPs(t.Context(), mailer, "https://x")
+		New(database, "salt").expireIPs(t.Context(), mailer, "https://x")
 
 		if got := time.Since(start); got != expiryNoticesTimeout {
 			t.Errorf("run took %s, want %s", got, expiryNoticesTimeout)
@@ -74,5 +74,56 @@ func TestStalledMailServerDoesNotBlockExpiry(t *testing.T) {
 		if len(unnotified) != 19 {
 			t.Errorf("%d users left to notify, want all but the first", len(unnotified))
 		}
+	})
+}
+
+func TestRunExpiryRemovesExpiredIPsEveryHour(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.db")
+	synctest.Test(t, func(t *testing.T) {
+		database, err := db.Open("file:"+path, 90)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer database.Close()
+		raw, err := sql.Open("sqlite", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer raw.Close()
+		s := New(database, "salt")
+		client := s.Connect("hash", "192.0.2.1", "test")
+
+		ctx, cancel := context.WithCancel(t.Context())
+		stopped := make(chan struct{})
+		go func() {
+			defer close(stopped)
+			s.RunExpiry(ctx, nil, "")
+		}()
+
+		for _, wait := range []time.Duration{expiryStartDelay, expiryInterval} {
+			// Without an authorized email, no notice is due and no mailer is needed.
+			if err := database.UpsertIPRecord(t.Context(), user, ip); err != nil {
+				t.Fatal(err)
+			}
+			if snap, err := client.Snapshot(t.Context()); err != nil || len(snap.IPs) != 1 {
+				t.Fatalf("before expiry: snapshot = %+v, %v; want one IP", snap, err)
+			}
+			if _, err := raw.Exec(`UPDATE ip_records SET authed_at = '1990-01-01T00:00:00Z'`); err != nil {
+				t.Fatal(err)
+			}
+
+			start := time.Now()
+			<-client.Changed()
+			if got := time.Since(start); got != wait {
+				t.Errorf("signaled after %s, want %s", got, wait)
+			}
+			if snap, err := client.Snapshot(t.Context()); err != nil || len(snap.IPs) != 0 {
+				t.Errorf("after expiry: snapshot = %+v, %v; want no IPs", snap, err)
+			}
+			synctest.Wait()
+		}
+
+		cancel()
+		<-stopped
 	})
 }
