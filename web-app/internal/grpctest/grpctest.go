@@ -3,18 +3,17 @@ package grpctest
 
 import (
 	"context"
-	"crypto/sha256"
 	"net"
 	"testing"
 	"time"
 
-	"golang.org/x/crypto/bcrypt"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/test/bufconn"
 
 	tylerv1 "github.com/endzyme/the-tyler/proto/gen/tyler/v1"
+	"github.com/endzyme/the-tyler/web-app/internal/apikey"
 	"github.com/endzyme/the-tyler/web-app/internal/db"
 	internalgrpc "github.com/endzyme/the-tyler/web-app/internal/grpc"
 )
@@ -23,12 +22,11 @@ const salt = "salt"
 
 func CreateKey(t *testing.T, database *db.DB, key string) int64 {
 	t.Helper()
-	digest := sha256.Sum256([]byte(salt + key))
-	hash, err := bcrypt.GenerateFromPassword(digest[:], bcrypt.MinCost)
+	hash, err := apikey.Hash(salt, key)
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, err := database.CreateAPIKey(t.Context(), key, string(hash))
+	id, err := database.CreateAPIKey(t.Context(), key, hash)
 	if err != nil {
 		t.Fatal(err)
 	}

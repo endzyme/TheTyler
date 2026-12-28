@@ -3,7 +3,6 @@ package handler
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/base64"
 	"log"
 	"net"
@@ -13,7 +12,7 @@ import (
 	"strconv"
 	"strings"
 
-	"golang.org/x/crypto/bcrypt"
+	"github.com/endzyme/the-tyler/web-app/internal/apikey"
 )
 
 func isIPOrCIDR(s string) bool {
@@ -258,15 +257,14 @@ func (h *Handler) adminKeys(w http.ResponseWriter, r *http.Request) {
 		}
 		key := base64.URLEncoding.EncodeToString(rawKey)
 
-		digest := sha256.Sum256([]byte(h.cfg.APIKeySalt + key))
-		hash, err := bcrypt.GenerateFromPassword(digest[:], bcrypt.DefaultCost)
+		hash, err := apikey.Hash(h.cfg.APIKeySalt, key)
 		if err != nil {
-			log.Printf("admin: bcrypt key: %v", err)
+			log.Printf("admin: hash key: %v", err)
 			h.renderError(w, r, "Internal error.", http.StatusInternalServerError)
 			return
 		}
 
-		id, err := h.db.CreateAPIKey(ctx, name, string(hash))
+		id, err := h.db.CreateAPIKey(ctx, name, hash)
 		if err != nil {
 			log.Printf("admin: create key: %v", err)
 			h.renderError(w, r, "Internal error.", http.StatusInternalServerError)
