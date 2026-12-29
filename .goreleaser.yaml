@@ -45,6 +45,11 @@ archives:
 checksum:
   name_template: "checksums.txt"
 
+release:
+  # Mark tags with a suffix (v1.2.3-rc1) as pre-releases so GitHub's "latest",
+  # which the-tyler-update.sh polls, stays on the newest stable release.
+  prerelease: auto
+
 changelog:
   sort: asc
   filters:
