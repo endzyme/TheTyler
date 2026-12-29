@@ -29,8 +29,10 @@ type Config struct {
 	DatabaseURL        string
 	HTTPPort           int
 	GRPCPort           int
-	TrustProxy         bool
-	Dev                bool
+	// TrustProxy takes the client IP from X-Forwarded-For. Off by default: it is
+	// only safe behind a proxy that overwrites that header.
+	TrustProxy bool
+	Dev        bool
 }
 
 func Load() (*Config, error) {

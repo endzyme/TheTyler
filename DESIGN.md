@@ -247,7 +247,7 @@ TOKEN_EXPIRY_MINUTES=15
 IP_TTL_DAYS=90
 HTTP_PORT=8080
 GRPC_PORT=9090
-TRUST_PROXY=true                            # Only behind a proxy that overwrites X-Forwarded-For
+TRUST_PROXY=false                           # Default. Set to true behind a proxy that overwrites X-Forwarded-For
 
 # Database
 DATABASE_URL=./data/app.db                  # Path to the SQLite file

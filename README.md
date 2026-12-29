@@ -88,6 +88,8 @@ Supported email providers (configured via `EMAIL_DRIVER` env var):
 
 **Rate Limiting** — The email form accepts 5 submissions per IP every 5 minutes, counted in memory. Extra submissions are ignored silently. Add a limit at your reverse proxy or CDN if you need more than that.
 
+**Reverse Proxies** — `X-Forwarded-For` is ignored by default. If the web app runs behind a reverse proxy, set `TRUST_PROXY=true` so it authorizes the visitor's IP rather than the proxy's. Use it only with a proxy that overwrites the header; see the [install guide](docs/ubuntu-install.md#3-configure-the-web-app).
+
 **Shared / NAT IPs** — If a user authorizes from a shared network (corporate, CGNAT, university), all users behind that NAT gain access. This is a fundamental limitation of IP-based allowlisting.
 
 **nftables Rule Position** — The sync agent can detect and recreate a missing jump rule but cannot safely reorder rules it does not own. A broad `drop` rule inserted above the jump rule by another process will block traffic regardless of the allowlist.
