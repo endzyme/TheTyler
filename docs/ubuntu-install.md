@@ -90,7 +90,17 @@ SMTP_FROM=you@gmail.com
 # GRPC_PORT=9090
 ```
 
-`TRUST_PROXY=true` is required when Caddy (or any reverse proxy) sits in front of the app.
+`TRUST_PROXY` defaults to `false`: the app ignores `X-Forwarded-For` and uses the
+address that connected to it. Behind Caddy or any other reverse proxy, set it to
+exactly `true`, as above. Otherwise the app sees every visitor as the proxy's IP
+and authorizes that instead of theirs. The app logs the current mode at startup.
+
+Only turn it on behind a proxy that **overwrites** `X-Forwarded-For`, and keep
+the app's HTTP port unreachable except through that proxy. The app uses the first
+address in the header, so anyone who can set it can authorize any IP and get
+around the submission limit. Caddy overwrites it by default. With nginx, use
+`proxy_set_header X-Forwarded-For $remote_addr;` rather than
+`$proxy_add_x_forwarded_for`, which appends (nginx is untested here).
 
 The SQLite database runs in WAL mode: while the app is running, recent writes
 live in `app.db-wal` next to `app.db`, so the data directory must be writable by

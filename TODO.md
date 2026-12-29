@@ -42,6 +42,5 @@ Not planned. A client could apply the allowlist as a Kubernetes `NetworkPolicy` 
 
 ## Security Hardening
 
-1. **Spoofable client IP** — with `TRUST_PROXY=true`, `extractIP` (`web-app/internal/handler/submit.go`) trusts the *leftmost* `X-Forwarded-For` entry. Safe behind stock Caddy (it overwrites XFF from untrusted clients), but proxies that append (such as nginx with `$proxy_add_x_forwarded_for`) let a client choose that value: an authorized user can allowlist an arbitrary IP and evade the per-IP submit rate limit. Use the rightmost entry or a configurable trusted-hop count.
-2. **Bind address** — HTTP `:8080` and plaintext gRPC `:9090` listen on all interfaces; only the host firewall keeps them private. Add bind-address config (default loopback when behind a proxy).
-3. **CSP** — `script-src` allows `https://unpkg.com` and `'unsafe-inline'`. Self-host htmx and move the inline admin script to a file so both can be dropped.
+1. **Bind address** — HTTP `:8080` and plaintext gRPC `:9090` listen on all interfaces; only the host firewall keeps them private. Add bind-address config (default loopback when behind a proxy).
+2. **CSP** — `script-src` allows `https://unpkg.com` and `'unsafe-inline'`. Self-host htmx and move the inline admin script to a file so both can be dropped.

@@ -73,6 +73,11 @@ func main() {
 	if err != nil {
 		log.Fatalf("config: %v", err)
 	}
+	if cfg.TrustProxy {
+		log.Print("TRUST_PROXY=true: client IPs come from X-Forwarded-For; the proxy must overwrite that header, not append to it")
+	} else {
+		log.Print("TRUST_PROXY is off (default): X-Forwarded-For is ignored; behind a reverse proxy, set TRUST_PROXY=true or the proxy's IP is authorized instead of the visitor's")
+	}
 
 	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)", cfg.DatabaseURL)
 	database, err := db.Open(dsn, cfg.IPTTLDays)
