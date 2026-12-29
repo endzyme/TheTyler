@@ -54,19 +54,16 @@ func (s *Service) RemoveEmail(ctx context.Context, email string) error {
 // ErrNotAuthorized if the email has been removed: sessions live for 30 days, so
 // a removed user could otherwise keep adding IPs until their cookie expired.
 func (s *Service) AuthorizeIP(ctx context.Context, email, ip string) (existed bool, err error) {
-	authorized, err := s.db.IsEmailAuthorized(ctx, email)
-	if err != nil {
-		return false, err
-	}
-	if !authorized {
-		return false, ErrNotAuthorized
-	}
 	existing, err := s.db.GetIPRecord(ctx, email, ip)
 	if err != nil {
 		return false, err
 	}
-	if err := s.db.UpsertIPRecord(ctx, email, ip); err != nil {
+	saved, err := s.db.SaveIPRecord(ctx, email, ip)
+	if err != nil {
 		return false, err
+	}
+	if !saved {
+		return false, ErrNotAuthorized
 	}
 	s.notifyAll()
 	return existing != nil, nil
@@ -93,8 +90,14 @@ func (s *Service) VisitFrom(ctx context.Context, email, ip string) (IPStatus, er
 	if record.Expired {
 		return IPExpired, nil
 	}
-	if err := s.db.UpsertIPRecord(ctx, email, ip); err != nil {
+	refreshed, err := s.db.RefreshIPRecord(ctx, email, ip)
+	if err != nil {
 		log.Printf("access: refresh TTL for %s: %v", ip, err)
+		return IPLive, nil
+	}
+	if !refreshed {
+		// The IP or the email was removed after the read above.
+		return IPUnknown, nil
 	}
 	return IPLive, nil
 }

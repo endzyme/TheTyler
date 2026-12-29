@@ -9,7 +9,7 @@
 | `access` | Rules for who is allowed: emails, IPs, API keys, key networks, expiry, and what each sync client receives | HTTP, gRPC, templates |
 | `handler` | Pages, forms, admin panel, sign-in links, rate limiting | Access rules |
 | `grpc` | Authenticating a stream and sending snapshots | Access rules, SQL |
-| `db` | All SQL | Decisions about who is allowed, except the IP lifetime filter |
+| `db` | All SQL | Decisions about who is allowed, except the IP lifetime filter and requiring an authorized email when saving or listing IPs, which must happen in the same statement |
 | `apikey`, `email`, `session`, `token`, `config` | One small job each | Imports of other internal packages |
 
 `cmd/web-app/main.go` only connects the packages and handles startup and shutdown.

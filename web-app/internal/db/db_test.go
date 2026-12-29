@@ -17,6 +17,22 @@ func openTest(t *testing.T, ttlDays int) *DB {
 	return d
 }
 
+func mustAddEmails(t *testing.T, d *DB, emails ...string) {
+	t.Helper()
+	for _, e := range emails {
+		if err := d.AddAuthorizedEmail(t.Context(), e); err != nil {
+			t.Fatalf("add email %s: %v", e, err)
+		}
+	}
+}
+
+func mustSaveIP(t *testing.T, d *DB, email, ip string) {
+	t.Helper()
+	if saved, err := d.SaveIPRecord(t.Context(), email, ip); err != nil || !saved {
+		t.Fatalf("save %s for %s = %v, %v; want saved", ip, email, saved, err)
+	}
+}
+
 func TestAPIKeyCIDRs(t *testing.T) {
 	ctx := context.Background()
 	d := openTest(t, 90)
@@ -85,14 +101,13 @@ func TestAPIKeyCIDRs(t *testing.T) {
 	}
 }
 
-func TestUpsertIPRecordDedupes(t *testing.T) {
+func TestSaveIPRecordDedupes(t *testing.T) {
 	ctx := context.Background()
 	d := openTest(t, 90)
+	mustAddEmails(t, d, "a@example.com")
 
 	for i := 0; i < 3; i++ {
-		if err := d.UpsertIPRecord(ctx, "a@example.com", "203.0.113.5"); err != nil {
-			t.Fatalf("upsert %d: %v", i, err)
-		}
+		mustSaveIP(t, d, "a@example.com", "203.0.113.5")
 	}
 
 	recs, err := d.ListIPRecords(ctx)
@@ -110,13 +125,10 @@ func TestUpsertIPRecordDedupes(t *testing.T) {
 func TestRemoveIPRecordScopedToCombo(t *testing.T) {
 	ctx := context.Background()
 	d := openTest(t, 90)
+	mustAddEmails(t, d, "a@example.com", "b@example.com")
 
-	if err := d.UpsertIPRecord(ctx, "a@example.com", "203.0.113.5"); err != nil {
-		t.Fatalf("upsert a: %v", err)
-	}
-	if err := d.UpsertIPRecord(ctx, "b@example.com", "203.0.113.5"); err != nil {
-		t.Fatalf("upsert b: %v", err)
-	}
+	mustSaveIP(t, d, "a@example.com", "203.0.113.5")
+	mustSaveIP(t, d, "b@example.com", "203.0.113.5")
 
 	if err := d.RemoveIPRecord(ctx, "a@example.com", "203.0.113.5"); err != nil {
 		t.Fatalf("remove: %v", err)
@@ -148,9 +160,7 @@ func TestExpiryStatusAndNotification(t *testing.T) {
 	if err := d.AddAuthorizedEmail(ctx, "a@example.com"); err != nil {
 		t.Fatalf("add email: %v", err)
 	}
-	if err := d.UpsertIPRecord(ctx, "a@example.com", "203.0.113.5"); err != nil {
-		t.Fatalf("upsert: %v", err)
-	}
+	mustSaveIP(t, d, "a@example.com", "203.0.113.5")
 
 	rec, err := d.GetIPRecord(ctx, "a@example.com", "203.0.113.5")
 	if err != nil {
@@ -188,9 +198,7 @@ func TestExpiryStatusAndNotification(t *testing.T) {
 		t.Fatalf("expected no unnotified emails after marking, got %v", emails)
 	}
 
-	if err := d.UpsertIPRecord(ctx, "a@example.com", "203.0.113.5"); err != nil {
-		t.Fatalf("re-upsert: %v", err)
-	}
+	mustSaveIP(t, d, "a@example.com", "203.0.113.5")
 	emails, err = d.ListExpiredUnnotifiedEmails(ctx)
 	if err != nil {
 		t.Fatalf("list expired 3: %v", err)
@@ -207,9 +215,7 @@ func TestExpiryNotificationSkipsUnauthorizedEmail(t *testing.T) {
 	if err := d.AddAuthorizedEmail(ctx, "a@example.com"); err != nil {
 		t.Fatalf("add email: %v", err)
 	}
-	if err := d.UpsertIPRecord(ctx, "a@example.com", "203.0.113.5"); err != nil {
-		t.Fatalf("upsert: %v", err)
-	}
+	mustSaveIP(t, d, "a@example.com", "203.0.113.5")
 
 	emails, err := d.ListExpiredUnnotifiedEmails(ctx)
 	if err != nil {
@@ -240,12 +246,8 @@ func TestRemoveAuthorizedEmailPurgesIPs(t *testing.T) {
 			t.Fatalf("add email %s: %v", e, err)
 		}
 	}
-	if err := d.UpsertIPRecord(ctx, "a@example.com", "203.0.113.5"); err != nil {
-		t.Fatalf("upsert a: %v", err)
-	}
-	if err := d.UpsertIPRecord(ctx, "b@example.com", "203.0.113.9"); err != nil {
-		t.Fatalf("upsert b: %v", err)
-	}
+	mustSaveIP(t, d, "a@example.com", "203.0.113.5")
+	mustSaveIP(t, d, "b@example.com", "203.0.113.9")
 
 	if err := d.RemoveAuthorizedEmail(ctx, "a@example.com"); err != nil {
 		t.Fatalf("remove: %v", err)
@@ -278,5 +280,49 @@ func TestGetIPRecordMissing(t *testing.T) {
 	}
 	if rec != nil {
 		t.Fatalf("expected nil for unknown combo, got %+v", rec)
+	}
+}
+
+// Each case is a request that passed its checks before the admin's removal and
+// writes after it.
+func TestWritesAfterRemovalDoNotRestoreAccess(t *testing.T) {
+	const a, b, ip = "a@example.com", "b@example.com", "203.0.113.7"
+	removeEmail := func(d *DB, ctx context.Context) error { return d.RemoveAuthorizedEmail(ctx, a) }
+	removeIP := func(d *DB, ctx context.Context) error { return d.RemoveIPRecord(ctx, a, ip) }
+
+	for _, tc := range []struct {
+		name   string
+		remove func(*DB, context.Context) error
+		write  func(*DB, context.Context, string, string) (bool, error)
+	}{
+		{"save after email removed", removeEmail, (*DB).SaveIPRecord},
+		{"refresh after email removed", removeEmail, (*DB).RefreshIPRecord},
+		{"refresh after IP removed", removeIP, (*DB).RefreshIPRecord},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			d := openTest(t, 90)
+			mustAddEmails(t, d, a, b)
+			mustSaveIP(t, d, a, ip)
+			mustSaveIP(t, d, b, ip)
+
+			if err := tc.remove(d, ctx); err != nil {
+				t.Fatal(err)
+			}
+			if changed, err := tc.write(d, ctx, a, ip); err != nil || changed {
+				t.Errorf("write = %v, %v; want no change", changed, err)
+			}
+			if ips, err := d.GetActiveIPs(ctx); err != nil || len(ips) != 1 {
+				t.Errorf("active IPs = %v, %v; want the IP kept for the other user", ips, err)
+			}
+
+			if err := d.RemoveIPRecord(ctx, b, ip); err != nil {
+				t.Fatal(err)
+			}
+			mustAddEmails(t, d, a) // adding the email back must not revive the IP
+			if ips, err := d.GetActiveIPs(ctx); err != nil || len(ips) != 0 {
+				t.Errorf("active IPs = %v, %v; want none", ips, err)
+			}
+		})
 	}
 }

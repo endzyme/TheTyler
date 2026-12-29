@@ -41,7 +41,7 @@ func TestStalledMailServerDoesNotBlockExpiry(t *testing.T) {
 			if err := database.AddAuthorizedEmail(t.Context(), addr); err != nil {
 				t.Fatal(err)
 			}
-			if err := database.UpsertIPRecord(t.Context(), addr, "203.0.113.7"); err != nil {
+			if _, err := database.SaveIPRecord(t.Context(), addr, "203.0.113.7"); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -77,6 +77,10 @@ func TestStalledMailServerDoesNotBlockExpiry(t *testing.T) {
 	})
 }
 
+type discardMailer struct{}
+
+func (discardMailer) SendExpiryNotice(context.Context, string, string) error { return nil }
+
 func TestRunExpiryRemovesExpiredIPsEveryHour(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "app.db")
 	synctest.Test(t, func(t *testing.T) {
@@ -91,23 +95,26 @@ func TestRunExpiryRemovesExpiredIPsEveryHour(t *testing.T) {
 		}
 		defer raw.Close()
 		s := New(database, "salt")
+		if err := s.AddEmail(t.Context(), user); err != nil {
+			t.Fatal(err)
+		}
 		client := s.Connect("hash", "192.0.2.1", "test")
 
 		ctx, cancel := context.WithCancel(t.Context())
 		stopped := make(chan struct{})
 		go func() {
 			defer close(stopped)
-			s.RunExpiry(ctx, nil, "")
+			s.RunExpiry(ctx, discardMailer{}, "")
 		}()
 
 		for _, wait := range []time.Duration{expiryStartDelay, expiryInterval} {
-			// Without an authorized email, no notice is due and no mailer is needed.
-			if err := database.UpsertIPRecord(t.Context(), user, ip); err != nil {
+			if _, err := s.AuthorizeIP(t.Context(), user, ip); err != nil {
 				t.Fatal(err)
 			}
 			if snap, err := client.Snapshot(t.Context()); err != nil || len(snap.IPs) != 1 {
 				t.Fatalf("before expiry: snapshot = %+v, %v; want one IP", snap, err)
 			}
+			<-client.Changed() // the signal from AuthorizeIP
 			if _, err := raw.Exec(`UPDATE ip_records SET authed_at = '1990-01-01T00:00:00Z'`); err != nil {
 				t.Fatal(err)
 			}
