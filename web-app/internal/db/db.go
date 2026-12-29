@@ -275,21 +275,51 @@ func (d *DB) ListAuthorizedEmails(ctx context.Context) ([]AuthorizedEmail, error
 	return out, rows.Err()
 }
 
-func (d *DB) UpsertIPRecord(ctx context.Context, email, ip string) error {
-	_, err := d.sql.ExecContext(ctx, `
+// SaveIPRecord adds the record or restarts its TTL. It saves nothing and returns
+// false if the email is not authorized. The check and the write are one
+// statement so that a removal cannot run between them.
+func (d *DB) SaveIPRecord(ctx context.Context, email, ip string) (saved bool, err error) {
+	return d.execChanged(ctx, `
 INSERT INTO ip_records (email, ip, authed_at, expiry_notified_at)
-VALUES (?, ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'), NULL)
+SELECT email, ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'), NULL
+FROM authorized_emails WHERE email = ?
 ON CONFLICT(email, ip) DO UPDATE SET
     authed_at = excluded.authed_at,
     expiry_notified_at = NULL`,
-		email, ip,
+		ip, email,
 	)
-	return err
 }
 
+// RefreshIPRecord restarts the TTL of an existing record. Unlike SaveIPRecord it
+// never adds one, so it cannot bring back a record that was just removed. It
+// returns false if there is no record or the email is not authorized.
+func (d *DB) RefreshIPRecord(ctx context.Context, email, ip string) (refreshed bool, err error) {
+	return d.execChanged(ctx, `
+UPDATE ip_records
+SET authed_at = strftime('%Y-%m-%dT%H:%M:%SZ','now'), expiry_notified_at = NULL
+WHERE email = ? AND ip = ?
+  AND email IN (SELECT email FROM authorized_emails)`,
+		email, ip,
+	)
+}
+
+// execChanged reports whether the statement changed any row.
+func (d *DB) execChanged(ctx context.Context, query string, args ...any) (bool, error) {
+	res, err := d.sql.ExecContext(ctx, query, args...)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// GetActiveIPs skips records whose email is not authorized. None are created
+// any more, but older versions could leave them behind.
 func (d *DB) GetActiveIPs(ctx context.Context) ([]string, error) {
 	rows, err := d.sql.QueryContext(ctx,
-		fmt.Sprintf(`SELECT DISTINCT ip FROM ip_records WHERE authed_at > strftime('%%Y-%%m-%%dT%%H:%%M:%%SZ','now','-%d days')`, d.ipTTLDays),
+		fmt.Sprintf(`SELECT DISTINCT ip FROM ip_records
+WHERE authed_at > strftime('%%Y-%%m-%%dT%%H:%%M:%%SZ','now','-%d days')
+  AND email IN (SELECT email FROM authorized_emails)`, d.ipTTLDays),
 	)
 	if err != nil {
 		return nil, err

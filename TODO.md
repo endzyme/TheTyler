@@ -37,7 +37,6 @@ Not planned. A client could apply the allowlist as a Kubernetes `NetworkPolicy` 
 
 ## Fixes
 
-- **Removal race** — `access.AuthorizeIP` and `access.VisitFrom` check the user and save the IP in separate queries. An email removed in between leaves an active IP behind. See [issue #25](https://github.com/endzyme/TheTyler/issues/25).
 - **Email expiry text** — the magic link email always says 15 minutes, whatever `TOKEN_EXPIRY_MINUTES` is set to.
 
 ## Security Hardening

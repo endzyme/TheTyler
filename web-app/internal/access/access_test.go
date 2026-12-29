@@ -2,6 +2,7 @@ package access
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"path/filepath"
 	"slices"
@@ -148,6 +149,43 @@ func TestVisitFromReportsStatus(t *testing.T) {
 				t.Errorf("status = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// Older versions could leave an IP behind when its email was removed.
+func TestLeftoverIPOfARemovedEmailIsNotAllowed(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "app.db")
+	database, err := db.Open("file:"+path, 90)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	s := New(database, "salt")
+	if err := s.AddEmail(ctx, user); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AuthorizeIP(ctx, user, ip); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if _, err := raw.Exec(`DELETE FROM authorized_emails`); err != nil {
+		t.Fatal(err)
+	}
+
+	snap, err := s.Connect("hash", "192.0.2.1", "test").Snapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.IPs) != 0 {
+		t.Errorf("allowed IPs = %v, want none", snap.IPs)
+	}
+	if got, err := s.VisitFrom(ctx, user, ip); err != nil || got != IPUnknown {
+		t.Errorf("VisitFrom = %v, %v; want IPUnknown", got, err)
 	}
 }
 
